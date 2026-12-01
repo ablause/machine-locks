@@ -382,13 +382,13 @@ function drawBand($: EngineInterface, e: RenderEvent, model: BandModel) {
   return (
     <Box flexDirection="column">
       <Box flexWrap="wrap" columnGap={3}>
-        <Text dimColor>verrous</Text>
+        <Text dimColor>locks</Text>
         {model.gauge && (
           <Text key="gauge">
             <Text dimColor>machine </Text>
             <Text color={model.gauge.isFull ? WARN : ACCENT}>{'█'.repeat(filled)}</Text>
             <Text color={RULE}>{'░'.repeat(GAUGE_CELLS - filled)}</Text>
-            <Text dimColor>{` ${model.gauge.freeGb} Go libres sur ${model.gauge.usableGb}`}</Text>
+            <Text dimColor>{` ${model.gauge.freeGb} GB free of ${model.gauge.usableGb}`}</Text>
           </Text>
         )}
         {model.rows.map(r => (
@@ -397,19 +397,19 @@ function drawBand($: EngineInterface, e: RenderEvent, model: BandModel) {
             <Text color={r.held > 0 ? ACCENT : RULE}>{'●'.repeat(Math.min(r.held, r.max))}</Text>
             <Text color={RULE}>{'○'.repeat(Math.max(0, r.max - r.held))}</Text>
             {r.holders.length > 0 && <Text dimColor>{` ${r.holders.join(', ')}`}</Text>}
-            {r.queued > 0 && <Text color={WARN}>{` +${r.queued} en file`}</Text>}
+            {r.queued > 0 && <Text color={WARN}>{` +${r.queued} queued`}</Text>}
           </Text>
         ))}
       </Box>
       {(model.held.length > 0 || model.queued.length > 0) && (
         <Box flexWrap="wrap" columnGap={2}>
           {model.held.map(s => (
-            <Button key={`release-${s.resource}-${s.label}`} label={`Libérer ${slotName(s)}`} variant="secondary" onPress={() => releaseFromBand($, s)} />
+            <Button key={`release-${s.resource}-${s.label}`} label={`Release ${slotName(s)}`} variant="secondary" onPress={() => releaseFromBand($, s)} />
           ))}
           {model.queued.map(s => (
             <Box key={`queued-${s.resource}-${s.label}`} columnGap={1}>
-              <Text color={WARN}>{`en file #${s.position} ${slotName(s)}`}</Text>
-              <Button key={`leave-${s.resource}-${s.label}`} label="Quitter la file" variant="secondary" onPress={() => releaseFromBand($, s)} />
+              <Text color={WARN}>{`queued #${s.position} ${slotName(s)}`}</Text>
+              <Button key={`leave-${s.resource}-${s.label}`} label="Leave the line" variant="secondary" onPress={() => releaseFromBand($, s)} />
             </Box>
           ))}
         </Box>

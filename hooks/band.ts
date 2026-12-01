@@ -38,7 +38,7 @@ export function bandModelOf(view: BandView): BandModel | null {
   const rows = Object.entries(locks)
     .filter(([, l]) => l.holders.length > 0 || l.queue.length > 0)
     .map(([resource, l]) => {
-      const own = l.holders.filter(h => h.session === session).map(h => `toi${h.label ? ` ${h.label}` : ''}${h.since === undefined ? '' : `, ${minutesOf(at - h.since)}`}`)
+      const own = l.holders.filter(h => h.session === session).map(h => `you${h.label ? ` ${h.label}` : ''}${h.since === undefined ? '' : `, ${minutesOf(at - h.since)}`}`)
       const others = l.holders.filter(h => h.session !== session).map(h => h.name)
       return { resource, held: l.holders.length, max: l.scale?.max ?? l.capacity, isOwn: own.length > 0, holders: [...own, ...others], queued: l.queue.length }
     })
