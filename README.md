@@ -41,7 +41,7 @@ waits in line instead of colliding with the other. Every session that loads the 
 - a wake-up: a queued session ends its turn, and the session that frees the slot sends it `GRANTED <resource>`
   directly, so nobody polls;
 - Bash guards: a device boot runs only in a session that holds a slot, and a command that acts on every
-  session's device at once (`simctl shutdown all`, `adb kill-server`) never runs;
+  session's device at once (`simctl shutdown all`, `adb kill-server`) is refused while the device is in use;
 - a band above the prompt with what this session holds or waits on, and buttons to release a slot or leave
   the line;
 - slots sized by the machine: a resource can say what one slot uses in memory and cores, and slots are then
