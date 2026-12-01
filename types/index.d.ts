@@ -28,6 +28,7 @@ export type MachineLocksRelease = { resource: string; released: MachineLocksHold
  * A promoted session is told GRANTED directly; one that cannot be reached is dropped and the next one is tried.
  */
 export type MachineLocks = {
+  /** The stored table, plus `ios-simulator` and `android-emulator` as their built-in one-slot locks while nobody has stored them. */
   list: () => Promise<MachineLocksTable>
   /** Frees the slots (held or queued) of `session` on `resource`, only the one labelled `label` when given. */
   release: (resource: string, session: string, label?: string) => Promise<MachineLocksRelease[]>

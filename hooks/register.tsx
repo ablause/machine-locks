@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 import type { MachineLocks, MachineLocksGuard as Guard, MachineLocksHold as Hold, MachineLocksHolder as Holder, MachineLocksRelease as Release, MachineLocksTable as Locks } from '../types'
-import { acquireIn, admitIn, budgetOf, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
+import { acquireIn, admitIn, budgetOf, builtInLockOf, resourceNameOf, withBuiltIns, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
 import type { AgentRow, Budget } from './table'
 import { bandModelOf } from './band'
 import { stackBands } from './bands'
@@ -60,6 +60,7 @@ const ALERTED_KEY = 'alerted'
 const HISTORY_KEY = 'history'
 
 const DESCRIPTION = `Exclusive resources shared by every Claude session on this machine (a simulator or device, a local database, fixed ports, build capacity), so two sessions never use one at once.
+Ready without a define: "ios-simulator" and "android-emulator" (one session at a time, Bash refuses their boot commands without a slot) and "port:<number>" for any fixed port, such as "port:8081" for Metro (one session at a time). Acquire one before booting or driving the device, or before starting a server on that port, and release it when done.
 Actions: "list" (every resource with its capacity, holders and queue); "history" (per resource, how often a slot was queued for and how long slots waited and were held: what to size a capacity or memoryGb on); "define" (resource, capacity; add memoryGb and/or cores, what one slot uses, and the resource draws on the machine's memory and cores, shared with every other resource defined so, capacity becoming its own max; add guard to have Bash refuse the commands that need a slot of it, or that act on every session's instance at once); "acquire" (resource, label: answers granted, or queued with how many are ahead; when queued, do not touch the resource and end your turn on "Waiting on <resource> for <label>": a GRANTED <resource> message wakes you once a slot frees); "release" (resource, label: frees your slot as soon as you are done, and the next session in line is told); "remove" (resource, refused while another session holds or waits on it).
 "label" says what the slot is for, such as a task id; a second slot of the same resource takes another label (T2#2). Every slot of this session is freed when it exits.`
 
@@ -222,8 +223,8 @@ async function releaseSession(o: Ops, session: string): Promise<Release[]> {
 }
 
 const apiOf = (o: Ops): MachineLocks => ({
-  list: () => loadLocks(o),
-  release: (resource, session, label) => release(o, resource, label === undefined ? { session } : { session, label }),
+  list: async () => withBuiltIns(await loadLocks(o)),
+  release: (resource, session, label) => release(o, resourceNameOf(resource), label === undefined ? { session } : { session, label }),
   releaseSession: session => releaseSession(o, session),
 })
 
@@ -328,7 +329,7 @@ async function acquire(o: Ops, resource: string, label: string): Promise<string>
 
 /** Another session's slot is freed only once that session is gone: a live one is asked to release it itself. */
 async function releaseFor(o: Ops, resource: string, input: Input): Promise<string> {
-  const lock = (await loadLocks(o))[resource]
+  const lock = (await loadLocks(o))[resource] ?? builtInLockOf(resource)
   if (!lock) return `${resource} is not defined`
   const own = await o.id()
   const target = input.holder
@@ -346,8 +347,9 @@ async function releaseFor(o: Ops, resource: string, input: Input): Promise<strin
 }
 
 async function respond(o: Ops, input: Input): Promise<string> {
-  const { action = '', resource = '', label = '' } = input
-  if (action === 'list') return JSON.stringify(await loadLocks(o), null, 1)
+  const { action = '', label = '' } = input
+  const resource = resourceNameOf(input.resource ?? '')
+  if (action === 'list') return JSON.stringify(withBuiltIns(await loadLocks(o)), null, 1)
   if (action === 'history') return JSON.stringify(historyStatsOf(await loadHistory(o)), null, 1)
   if (resource === '') return 'resource is required'
   if (action === 'define') return define(o, resource, input)
@@ -356,7 +358,8 @@ async function respond(o: Ops, input: Input): Promise<string> {
   if (action === 'remove') {
     const session = await o.id()
     const { heldBy } = await changeLocks(o, all => removeIn(all, resource, session))
-    return heldBy.length ? `${resource} kept: another session still holds or waits on it (${heldBy.join(', ')})` : `${resource} removed`
+    if (heldBy.length) return `${resource} kept: another session still holds or waits on it (${heldBy.join(', ')})`
+    return builtInLockOf(resource) ? `${resource} is built in: back to its default, one session at a time` : `${resource} removed`
   }
   return `unknown action ${action}`
 }
@@ -381,13 +384,13 @@ function drawBand($: EngineInterface, e: RenderEvent, model: BandModel) {
   return (
     <Box flexDirection="column">
       <Box flexWrap="wrap" columnGap={3}>
-        <Text dimColor>verrous</Text>
+        <Text dimColor>locks</Text>
         {model.gauge && (
           <Text key="gauge">
             <Text dimColor>machine </Text>
             <Text color={model.gauge.isFull ? WARN : ACCENT}>{'█'.repeat(filled)}</Text>
             <Text color={RULE}>{'░'.repeat(GAUGE_CELLS - filled)}</Text>
-            <Text dimColor>{` ${model.gauge.freeGb} Go libres sur ${model.gauge.usableGb}`}</Text>
+            <Text dimColor>{` ${model.gauge.freeGb} GB free of ${model.gauge.usableGb}`}</Text>
           </Text>
         )}
         {model.rows.map(r => (
@@ -396,19 +399,19 @@ function drawBand($: EngineInterface, e: RenderEvent, model: BandModel) {
             <Text color={r.held > 0 ? ACCENT : RULE}>{'●'.repeat(Math.min(r.held, r.max))}</Text>
             <Text color={RULE}>{'○'.repeat(Math.max(0, r.max - r.held))}</Text>
             {r.holders.length > 0 && <Text dimColor>{` ${r.holders.join(', ')}`}</Text>}
-            {r.queued > 0 && <Text color={WARN}>{` +${r.queued} en file`}</Text>}
+            {r.queued > 0 && <Text color={WARN}>{` +${r.queued} queued`}</Text>}
           </Text>
         ))}
       </Box>
       {(model.held.length > 0 || model.queued.length > 0) && (
         <Box flexWrap="wrap" columnGap={2}>
           {model.held.map(s => (
-            <Button key={`release-${s.resource}-${s.label}`} label={`Libérer ${slotName(s)}`} variant="secondary" onPress={() => releaseFromBand($, s)} />
+            <Button key={`release-${s.resource}-${s.label}`} label={`Release ${slotName(s)}`} variant="secondary" onPress={() => releaseFromBand($, s)} />
           ))}
           {model.queued.map(s => (
             <Box key={`queued-${s.resource}-${s.label}`} columnGap={1}>
-              <Text color={WARN}>{`en file #${s.position} ${slotName(s)}`}</Text>
-              <Button key={`leave-${s.resource}-${s.label}`} label="Quitter la file" variant="secondary" onPress={() => releaseFromBand($, s)} />
+              <Text color={WARN}>{`queued #${s.position} ${slotName(s)}`}</Text>
+              <Button key={`leave-${s.resource}-${s.label}`} label="Leave the line" variant="secondary" onPress={() => releaseFromBand($, s)} />
             </Box>
           ))}
         </Box>
@@ -473,7 +476,7 @@ export const register: Register = on => {
           holder: { type: 'string', description: 'release: the session id or name of a session that is gone, to free its slot' },
           guard: {
             type: 'object',
-            description: 'define: regular expressions matched against Bash commands. ios-simulator and android-emulator watch their device commands without one',
+            description: 'define: regular expressions matched against Bash commands. ios-simulator and android-emulator watch their device commands without one; an empty object turns that off',
             properties: {
               needs: { type: 'array', items: { type: 'string' }, description: 'commands that run only while this session holds a slot' },
               forbid: { type: 'array', items: { type: 'string' }, description: 'commands that never run: they act on every session at once' },

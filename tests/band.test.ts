@@ -27,7 +27,7 @@ test('the band shows the room, its own slots first and its place in line', () =>
     }),
   )
   expect(model?.gauge).toEqual({ freeGb: 8, usableGb: 25.6, share: 1 - 8192 / 26_214.4, isFull: false })
-  expect(model?.rows[0]).toEqual({ resource: 'ios-simulator', held: 2, max: 6, isOwn: true, holders: ['toi T1, 12 min', 'beta'], queued: 0 })
+  expect(model?.rows[0]).toEqual({ resource: 'ios-simulator', held: 2, max: 6, isOwn: true, holders: ['you T1, 12 min', 'beta'], queued: 0 })
   expect(model?.held).toEqual([{ resource: 'ios-simulator', label: 'T1' }])
   expect(model?.queued).toEqual([{ resource: 'android-emulator', label: 'T2', position: 2 }])
 })

@@ -9,9 +9,40 @@ const isSame = (a: Slot, b: Slot) => a.session === b.session && (a.label ?? '') 
 // A release without a label frees every slot of the session on that resource.
 const isMatch = (h: Holder, slot: Slot) => h.session === slot.session && (slot.label === undefined || (h.label ?? '') === slot.label)
 
+/** A fixed port as a resource name: `port:8081`. */
+const PORT_RESOURCE = /^port:0*(\d{1,5})$/
+
+/** The name a resource is stored under: `port:08081` is `port:8081`, so one port is never two locks. */
+export const resourceNameOf = (resource: string): string => {
+  const port = PORT_RESOURCE.exec(resource)?.[1]
+  return port === undefined ? resource : `port:${Number(port)}`
+}
+
+const isPort = (resource: string) => {
+  const port = Number(PORT_RESOURCE.exec(resource)?.[1] ?? NaN)
+  return port >= 1 && port <= 65_535
+}
+
+/** The devices every session knows without a define; each fixed port is known too, by its `port:<number>` name. */
+export const BUILT_IN_DEVICES = ['ios-simulator', 'android-emulator'] as const
+
+/** The lock a resource starts from when nobody defined it: one slot, one session at a time. A `define` replaces it. */
+export const builtInLockOf = (resource: string): Lock | null =>
+  (BUILT_IN_DEVICES as readonly string[]).includes(resource) || isPort(resource) ? { capacity: 1, holders: [], queue: [] } : null
+
+/** True for a stored lock nobody holds or waits on that says nothing its built-in default does not: storing it adds nothing. */
+const isBuiltInDefault = (resource: string, lock: Lock) =>
+  builtInLockOf(resource) !== null && lock.capacity === 1 && lock.holders.length === 0 && lock.queue.length === 0 && !lock.scale && !lock.guard
+
+/** The table as a session sees it: what is stored, plus the built-in devices nobody has defined or used yet. */
+export const withBuiltIns = (all: Locks): Locks => ({
+  ...Object.fromEntries(BUILT_IN_DEVICES.map(r => [r, builtInLockOf(r) as Lock])),
+  ...all,
+})
+
 // A budgeted lock only queues here: admitIn grants it against the whole machine, in the order every session asked.
 export function acquireIn(all: Locks, resource: string, holder: Holder): { next: Locks; outcome: 'granted' | 'queued' | 'unknown'; ahead: number } {
-  const lock = all[resource]
+  const lock = all[resource] ?? builtInLockOf(resource)
   if (!lock) return { next: all, outcome: 'unknown', ahead: 0 }
   if (lock.holders.some(h => isSame(h, holder))) return { next: all, outcome: 'granted', ahead: 0 }
   if (!lock.scale && lock.holders.length < lock.capacity) {
@@ -37,7 +68,9 @@ export function releaseIn(all: Locks, resource: string, slot: Slot, now: number)
   const released = [...lock.holders, ...lock.queue].filter(h => isMatch(h, slot))
   const holds = lock.holders.filter(h => isMatch(h, slot)).map(h => holdOf(resource, h, now))
   const { lock: updated, promoted } = fill({ ...lock, holders: lock.holders.filter(h => !isMatch(h, slot)), queue: lock.queue.filter(q => !isMatch(q, slot)) }, now)
-  return { next: { ...all, [resource]: updated }, released, promoted, holds }
+  // A port taken once would otherwise stay listed forever: a built-in lock back to its default is dropped.
+  const next = isBuiltInDefault(resource, updated) ? Object.fromEntries(Object.entries(all).filter(([r]) => r !== resource)) : { ...all, [resource]: updated }
+  return { next, released, promoted, holds }
 }
 
 const holdOf = (resource: string, h: Holder, now: number): Hold => ({
@@ -213,17 +246,26 @@ export function deadHoldersOf(all: Locks, live: ReadonlySet<string>): { resource
 
 const DEVICE_SCRIPT = String.raw`(?:scripts/device|\$D|\bdevice)\s+up\s+`
 
-/** What `ios-simulator` and `android-emulator` watch when defined without a guard of their own: the simctl and emulator CLIs, and agent-device's `device up`. */
+/** What `ios-simulator` and `android-emulator` watch unless defined with a guard of their own: the simctl and emulator CLIs, and agent-device's `device up`. */
 export const KNOWN_GUARDS: Record<string, Guard> = {
   'ios-simulator': {
     needs: [`${DEVICE_SCRIPT}ios\\b`, String.raw`\bsimctl\s+(?:boot|create|clone)\b`],
-    forbid: [String.raw`\bsimctl\s+(?:shutdown|erase|delete)\s+all\b`, String.raw`\bsimctl\s+(?!list\b)\S+\b.*\bbooted\b`, String.raw`\bkillall\b.*\bSimulator\b`],
+    forbid: [String.raw`\bsimctl\s+(?:shutdown|erase|delete)\s+all\b`, String.raw`\bsimctl\s+(?!list\b)\S+\b[^;&|\n]*\bbooted\b`, String.raw`\bkillall\b[^;&|\n]*\bSimulator\b`],
   },
   'android-emulator': {
     needs: [`${DEVICE_SCRIPT}android\\b`, String.raw`\bemulator\s+(?:-avd\b|@)`],
-    forbid: [String.raw`\badb\s+kill-server\b`, String.raw`\b(?:killall|pkill)\b.*\b(?:emulator|qemu)`],
+    forbid: [String.raw`\badb\s+kill-server\b`, String.raw`\b(?:killall|pkill)\b[^;&|\n]*\b(?:emulator|qemu)`],
   },
 }
+
+/**
+ * The command as the shell runs it, without the text it only carries: quoted strings and heredoc bodies. A search
+ * for `simctl boot`, a commit message or a README written through a heredoc boots nothing.
+ */
+export const commandTextOf = (command: string): string =>
+  command
+    .replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2(?=\s|$)/g, '<<heredoc')
+    .replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''")
 
 const matchOf = (sources: readonly string[] | undefined, command: string): string | null => {
   for (const source of sources ?? []) {
@@ -244,11 +286,16 @@ const matchOf = (sources: readonly string[] | undefined, command: string): strin
  */
 export function guardVerdictOf(all: Locks, command: string, session: string, tool: string, lineage?: readonly string[]): string | null {
   const isOwn = (h: Holder) => h.session === session && (lineage === undefined || h.agent === undefined || lineage.includes(h.agent))
-  for (const [resource, lock] of Object.entries(all)) {
+  // A string handed to a shell or to eval is run, not carried: such a command is matched whole.
+  const text = /\beval\b|\b(?:ba|z|da)?sh\s+(?:-\w*c\b|<<|-s\b)/.test(command) ? command : commandTextOf(command)
+  for (const [resource, lock] of Object.entries(withBuiltIns(all))) {
     const guard = lock.guard ?? KNOWN_GUARDS[resource]
-    const forbidden = matchOf(guard?.forbid, command)
+    // A built-in device as it ships forbids only while another session holds or waits on it: a session alone keeps its `booted` shortcuts.
+    const isAsShipped = builtInLockOf(resource) !== null && lock.capacity === 1 && !lock.scale && !lock.guard
+    const isShared = [...lock.holders, ...lock.queue].some(h => !isOwn(h))
+    const forbidden = !isAsShipped || isShared ? matchOf(guard?.forbid, text) : null
     if (forbidden) return `machine-locks: "${forbidden}" acts on every session's ${resource} at once. Target your own instance by its id instead.`
-    const needed = matchOf(guard?.needs, command)
+    const needed = matchOf(guard?.needs, text)
     if (needed && !lock.holders.some(isOwn)) {
       const waiting = lock.queue.some(isOwn)
       return waiting
