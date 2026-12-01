@@ -234,4 +234,7 @@ test('the guards read what the shell runs, not the text it carries', () => {
   expect(guardVerdictOf({}, "cat > README.md <<'EOF'\nxcrun simctl boot 1234\nEOF\ngit add README.md", 'a', 'locks')).toBeNull()
   expect(guardVerdictOf({}, 'xcrun simctl boot "iPhone 16" && echo ok', 'a', 'locks')).toContain('needs a ios-simulator slot')
   expect(guardVerdictOf({}, "cat <<EOF > x\nhi\nEOF\nxcrun simctl boot 1234", 'a', 'locks')).toContain('needs a ios-simulator slot')
+  expect(guardVerdictOf({}, 'bash -c "xcrun simctl boot 1234"', 'a', 'locks')).toContain('needs a ios-simulator slot')
+  expect(guardVerdictOf({}, "eval 'xcrun simctl boot 1234'", 'a', 'locks')).toContain('needs a ios-simulator slot')
+  expect(guardVerdictOf({}, "zsh <<'EOF'\nxcrun simctl boot 1234\nEOF", 'a', 'locks')).toContain('needs a ios-simulator slot')
 })

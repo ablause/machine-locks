@@ -286,7 +286,8 @@ const matchOf = (sources: readonly string[] | undefined, command: string): strin
  */
 export function guardVerdictOf(all: Locks, command: string, session: string, tool: string, lineage?: readonly string[]): string | null {
   const isOwn = (h: Holder) => h.session === session && (lineage === undefined || h.agent === undefined || lineage.includes(h.agent))
-  const text = commandTextOf(command)
+  // A string handed to a shell or to eval is run, not carried: such a command is matched whole.
+  const text = /\beval\b|\b(?:ba|z|da)?sh\s+(?:-\w*c\b|<<|-s\b)/.test(command) ? command : commandTextOf(command)
   for (const [resource, lock] of Object.entries(withBuiltIns(all))) {
     const guard = lock.guard ?? KNOWN_GUARDS[resource]
     // A built-in device as it ships forbids only while another session holds or waits on it: a session alone keeps its `booted` shortcuts.
