@@ -9,9 +9,25 @@ const isSame = (a: Slot, b: Slot) => a.session === b.session && (a.label ?? '') 
 // A release without a label frees every slot of the session on that resource.
 const isMatch = (h: Holder, slot: Slot) => h.session === slot.session && (slot.label === undefined || (h.label ?? '') === slot.label)
 
+/** A fixed port as a resource name: `port:8081`. */
+export const PORT_RESOURCE = /^port:\d{1,5}$/
+
+/** The resources every session knows without a define: one simulator, one emulator, and each fixed port, one session at a time. */
+export const BUILT_IN_RESOURCES = ['ios-simulator', 'android-emulator'] as const
+
+/** The lock a resource starts from when nobody defined it: one slot, guarded by its known commands. A `define` replaces it. */
+export const builtInLockOf = (resource: string): Lock | null =>
+  (BUILT_IN_RESOURCES as readonly string[]).includes(resource) || PORT_RESOURCE.test(resource) ? { capacity: 1, holders: [], queue: [] } : null
+
+/** The table as a session sees it: what is stored, plus the built-in resources nobody has defined or used yet. */
+export const withBuiltIns = (all: Locks): Locks => ({
+  ...Object.fromEntries(BUILT_IN_RESOURCES.map(r => [r, builtInLockOf(r) as Lock])),
+  ...all,
+})
+
 // A budgeted lock only queues here: admitIn grants it against the whole machine, in the order every session asked.
 export function acquireIn(all: Locks, resource: string, holder: Holder): { next: Locks; outcome: 'granted' | 'queued' | 'unknown'; ahead: number } {
-  const lock = all[resource]
+  const lock = all[resource] ?? builtInLockOf(resource)
   if (!lock) return { next: all, outcome: 'unknown', ahead: 0 }
   if (lock.holders.some(h => isSame(h, holder))) return { next: all, outcome: 'granted', ahead: 0 }
   if (!lock.scale && lock.holders.length < lock.capacity) {
@@ -244,7 +260,7 @@ const matchOf = (sources: readonly string[] | undefined, command: string): strin
  */
 export function guardVerdictOf(all: Locks, command: string, session: string, tool: string, lineage?: readonly string[]): string | null {
   const isOwn = (h: Holder) => h.session === session && (lineage === undefined || h.agent === undefined || lineage.includes(h.agent))
-  for (const [resource, lock] of Object.entries(all)) {
+  for (const [resource, lock] of Object.entries(withBuiltIns(all))) {
     const guard = lock.guard ?? KNOWN_GUARDS[resource]
     const forbidden = matchOf(guard?.forbid, command)
     if (forbidden) return `machine-locks: "${forbidden}" acts on every session's ${resource} at once. Target your own instance by its id instead.`

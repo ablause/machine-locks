@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { acquireIn, admitIn, budgetOf, linuxBudgetOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, HISTORY_SIZE, liveSessionsOf, longHeldOf, LONG_HOLD_MS, releaseIn, removeIn, roomOf } from '../hooks/table'
+import { acquireIn, admitIn, budgetOf, builtInLockOf, linuxBudgetOf, withBuiltIns, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, HISTORY_SIZE, liveSessionsOf, longHeldOf, LONG_HOLD_MS, releaseIn, removeIn, roomOf } from '../hooks/table'
 
 const one = { simulator: { capacity: 1, holders: [], queue: [] } }
 const a = { session: 'a', name: 'alpha', since: 0 }
@@ -182,4 +182,30 @@ test('a worker subagent needs the slot its own lineage took, never one another w
   expect(guardVerdictOf(table, boot, 'a', 'locks', ['w2'])).toContain('still queued')
   expect(guardVerdictOf(table, boot, 'a', 'locks', ['w3'])).toContain('needs a ios-simulator slot. Take one first')
   expect(guardVerdictOf(table, boot, 'a', 'locks')).toBeNull()
+})
+
+test('the simulator, the emulator and fixed ports queue without a define', () => {
+  for (const resource of ['ios-simulator', 'android-emulator', 'port:8081']) {
+    const first = acquireIn({}, resource, a)
+    const second = acquireIn(first.next, resource, b)
+    expect([first.outcome, second.outcome, second.ahead]).toEqual(['granted', 'queued', 0])
+    expect(second.next[resource]).toEqual({ capacity: 1, holders: [a], queue: [b] })
+  }
+  expect(acquireIn({}, 'simulator', a).outcome).toBe('unknown')
+  expect(builtInLockOf('port:http')).toBeNull()
+})
+
+test('a define replaces a built-in resource, and the table lists the built-ins nobody used yet', () => {
+  const defined = defineIn({}, 'ios-simulator', 3, 0).next
+  expect(acquireIn(acquireIn(defined, 'ios-simulator', a).next, 'ios-simulator', b).outcome).toBe('granted')
+  expect(Object.keys(withBuiltIns({ db: { capacity: 1, holders: [], queue: [] } }))).toEqual(['ios-simulator', 'android-emulator', 'db'])
+  expect(withBuiltIns(defined)['ios-simulator']?.capacity).toBe(3)
+})
+
+test('the device guards apply before anyone defines the device', () => {
+  expect(guardVerdictOf({}, 'xcrun simctl boot 1234', 'a', 'locks')).toContain('needs a ios-simulator slot. Take one first')
+  expect(guardVerdictOf({}, 'emulator -avd Pixel_9', 'a', 'locks')).toContain('android-emulator')
+  expect(guardVerdictOf({}, 'xcrun simctl shutdown all', 'a', 'locks')).toContain('at once')
+  expect(guardVerdictOf({}, 'npx expo start --port 8081', 'a', 'locks')).toBeNull()
+  expect(guardVerdictOf(acquireIn({}, 'ios-simulator', a).next, 'xcrun simctl boot 1234', 'a', 'locks')).toBeNull()
 })

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 import type { MachineLocks, MachineLocksGuard as Guard, MachineLocksHold as Hold, MachineLocksHolder as Holder, MachineLocksRelease as Release, MachineLocksTable as Locks } from '../types'
-import { acquireIn, admitIn, budgetOf, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
+import { acquireIn, admitIn, budgetOf, builtInLockOf, withBuiltIns, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
 import type { AgentRow, Budget } from './table'
 import { bandModelOf } from './band'
 import { stackBands } from './bands'
@@ -60,6 +60,7 @@ const ALERTED_KEY = 'alerted'
 const HISTORY_KEY = 'history'
 
 const DESCRIPTION = `Exclusive resources shared by every Claude session on this machine (a simulator or device, a local database, fixed ports, build capacity), so two sessions never use one at once.
+Ready without a define: "ios-simulator" and "android-emulator" (one session at a time, Bash refuses their boot commands without a slot) and "port:<number>" for any fixed port, such as "port:8081" for Metro (one session at a time). Acquire one before booting or driving the device, or before starting a server on that port, and release it when done.
 Actions: "list" (every resource with its capacity, holders and queue); "history" (per resource, how often a slot was queued for and how long slots waited and were held: what to size a capacity or memoryGb on); "define" (resource, capacity; add memoryGb and/or cores, what one slot uses, and the resource draws on the machine's memory and cores, shared with every other resource defined so, capacity becoming its own max; add guard to have Bash refuse the commands that need a slot of it, or that act on every session's instance at once); "acquire" (resource, label: answers granted, or queued with how many are ahead; when queued, do not touch the resource and end your turn on "Waiting on <resource> for <label>": a GRANTED <resource> message wakes you once a slot frees); "release" (resource, label: frees your slot as soon as you are done, and the next session in line is told); "remove" (resource, refused while another session holds or waits on it).
 "label" says what the slot is for, such as a task id; a second slot of the same resource takes another label (T2#2). Every slot of this session is freed when it exits.`
 
@@ -328,7 +329,7 @@ async function acquire(o: Ops, resource: string, label: string): Promise<string>
 
 /** Another session's slot is freed only once that session is gone: a live one is asked to release it itself. */
 async function releaseFor(o: Ops, resource: string, input: Input): Promise<string> {
-  const lock = (await loadLocks(o))[resource]
+  const lock = (await loadLocks(o))[resource] ?? builtInLockOf(resource)
   if (!lock) return `${resource} is not defined`
   const own = await o.id()
   const target = input.holder
@@ -347,7 +348,7 @@ async function releaseFor(o: Ops, resource: string, input: Input): Promise<strin
 
 async function respond(o: Ops, input: Input): Promise<string> {
   const { action = '', resource = '', label = '' } = input
-  if (action === 'list') return JSON.stringify(await loadLocks(o), null, 1)
+  if (action === 'list') return JSON.stringify(withBuiltIns(await loadLocks(o)), null, 1)
   if (action === 'history') return JSON.stringify(historyStatsOf(await loadHistory(o)), null, 1)
   if (resource === '') return 'resource is required'
   if (action === 'define') return define(o, resource, input)

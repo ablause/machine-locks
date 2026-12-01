@@ -214,6 +214,34 @@ test('Bash refuses a device boot until the session holds a slot', async ($, on) 
   expect((await boot()).result).toBe('booted')
 })
 
+test('with nothing defined, the second session queues for the simulator and is told GRANTED', async ($, on) => {
+  const m = machine(on)
+  on('tool.call', { tool: 'Bash' }, () => ({ result: 'booted' }) as never)
+  await $.session.start({ cwd: '/w/a', surface: null, isInteractive: false })
+  expect(await call($, { action: 'acquire', resource: 'ios-simulator', label: 'T1' })).toContain('ios-simulator granted')
+  m.as('b')
+  const boot = () => $.tool.call({ tool: 'Bash', command: 'xcrun simctl boot 1234' } as never) as Promise<{ deny?: string; result?: unknown }>
+  expect((await boot()).deny).toContain('needs a ios-simulator slot')
+  expect(await call($, { action: 'acquire', resource: 'ios-simulator', label: 'T2' })).toContain('queued, 0 ahead')
+  expect((await boot()).deny).toContain('still queued')
+  m.as('a')
+  expect(await call($, { action: 'release', resource: 'ios-simulator', label: 'T1' })).toBe('ios-simulator released, granted to session-b (T2)')
+  expect(m.sent[0]?.text).toStartWith('GRANTED ios-simulator T2:')
+  m.as('b')
+  expect((await boot()).result).toBe('booted')
+})
+
+test('a fixed port queues with nothing defined, and list shows the built-in devices', async ($, on) => {
+  const m = machine(on)
+  await $.session.start({ cwd: '/w/a', surface: null, isInteractive: false })
+  expect(Object.keys(JSON.parse(await call($, { action: 'list' })))).toEqual(['ios-simulator', 'android-emulator'])
+  expect(await call($, { action: 'release', resource: 'android-emulator' })).toBe('android-emulator: no slot of this session to release')
+  await call($, { action: 'acquire', resource: 'port:8081', label: 'metro' })
+  m.as('b')
+  expect(await call($, { action: 'acquire', resource: 'port:8081' })).toContain('queued, 0 ahead')
+  expect(await call($, { action: 'acquire', resource: 'db' })).toContain('db is not defined')
+})
+
 test('history reports what the released slots waited and held', async ($, on) => {
   const m = machine(on)
   await $.session.start({ cwd: '/w/a', surface: null, isInteractive: false })
