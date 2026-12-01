@@ -258,6 +258,15 @@ export const KNOWN_GUARDS: Record<string, Guard> = {
   },
 }
 
+/**
+ * The command as the shell runs it, without the text it only carries: quoted strings and heredoc bodies. A search
+ * for `simctl boot`, a commit message or a README written through a heredoc boots nothing.
+ */
+export const commandTextOf = (command: string): string =>
+  command
+    .replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2(?=\s|$)/g, '<<heredoc')
+    .replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''")
+
 const matchOf = (sources: readonly string[] | undefined, command: string): string | null => {
   for (const source of sources ?? []) {
     try {
@@ -277,12 +286,15 @@ const matchOf = (sources: readonly string[] | undefined, command: string): strin
  */
 export function guardVerdictOf(all: Locks, command: string, session: string, tool: string, lineage?: readonly string[]): string | null {
   const isOwn = (h: Holder) => h.session === session && (lineage === undefined || h.agent === undefined || lineage.includes(h.agent))
+  const text = commandTextOf(command)
   for (const [resource, lock] of Object.entries(withBuiltIns(all))) {
     const guard = lock.guard ?? KNOWN_GUARDS[resource]
-    // A device nobody on the machine has taken yet only asks for a slot: a session alone keeps its `booted` shortcuts.
-    const forbidden = resource in all ? matchOf(guard?.forbid, command) : null
+    // A built-in device as it ships forbids only while another session holds or waits on it: a session alone keeps its `booted` shortcuts.
+    const isAsShipped = builtInLockOf(resource) !== null && lock.capacity === 1 && !lock.scale && !lock.guard
+    const isShared = [...lock.holders, ...lock.queue].some(h => !isOwn(h))
+    const forbidden = !isAsShipped || isShared ? matchOf(guard?.forbid, text) : null
     if (forbidden) return `machine-locks: "${forbidden}" acts on every session's ${resource} at once. Target your own instance by its id instead.`
-    const needed = matchOf(guard?.needs, command)
+    const needed = matchOf(guard?.needs, text)
     if (needed && !lock.holders.some(isOwn)) {
       const waiting = lock.queue.some(isOwn)
       return waiting

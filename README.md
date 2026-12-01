@@ -83,11 +83,12 @@ session that has held a slot for 45 minutes is asked, once per hold, whether it 
 | `android-emulator` | `emulator -avd`, `emulator @`, `device up android`     | `adb kill-server`, killing every emulator                      |
 
 `device up` is the boot command of [agent-device](https://github.com/callstack/agent-device). The
-"Needs a slot" column applies from install. The "Never runs" column applies while a session holds or waits
-on that device, or once it is defined with more than one slot, so a session working alone keeps its `booted`
-shortcuts.
-Define the resource with `guard: {}` to turn both off. The guard reads the command text: it stops a slip,
-not a script that boots a device on its own, and a guard that fails lets the command run.
+"Needs a slot" column applies from install. The "Never runs" column applies while another session holds or
+waits on that device, or always once the device is defined with more than one slot, a budget or a guard, so a
+session working alone keeps its `booted` shortcuts. Define the resource with `guard: {}` to turn both off.
+The guard reads the command text, leaving out quoted strings and heredoc bodies, so a search or a commit
+message that names a boot command runs. It stops a slip, not a script that boots a device on its own, and a
+guard that fails lets the command run.
 
 ## How it works
 

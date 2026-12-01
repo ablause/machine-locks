@@ -210,7 +210,10 @@ test('a device nobody took yet asks for a slot before a boot, and refuses the co
   expect(guardVerdictOf({}, 'npx expo start --port 8081', 'a', 'locks')).toBeNull()
   const taken = acquireIn({}, 'ios-simulator', a).next
   expect(guardVerdictOf(taken, 'xcrun simctl boot 1234', 'a', 'locks')).toBeNull()
-  expect(guardVerdictOf(taken, 'xcrun simctl shutdown all', 'a', 'locks')).toContain('at once')
+  expect(guardVerdictOf(taken, 'xcrun simctl io booted screenshot x.png', 'a', 'locks')).toBeNull()
+  expect(guardVerdictOf(taken, 'xcrun simctl shutdown all', 'b', 'locks')).toContain('at once')
+  expect(guardVerdictOf(acquireIn(taken, 'ios-simulator', b).next, 'xcrun simctl shutdown all', 'a', 'locks')).toContain('at once')
+  expect(guardVerdictOf(defineIn({}, 'ios-simulator', 2, 0).next, 'xcrun simctl shutdown all', 'a', 'locks')).toContain('at once')
   expect(guardVerdictOf(taken, 'xcrun simctl boot 1234 && echo booted', 'a', 'locks')).toBeNull()
   expect(guardVerdictOf({ 'ios-simulator': { capacity: 1, holders: [], queue: [], guard: {} } }, 'xcrun simctl boot 1234', 'a', 'locks')).toBeNull()
 })
@@ -223,4 +226,12 @@ test('a port has one name, and its lock leaves the table once nobody holds or wa
   expect(releaseIn(held, 'port:8081', { session: 'a' }, 1).next).toEqual({})
   const defined = defineIn({}, 'port:5432', 2, 0).next
   expect(releaseIn(acquireIn(defined, 'port:5432', a).next, 'port:5432', { session: 'a' }, 1).next['port:5432']?.capacity).toBe(2)
+})
+
+test('the guards read what the shell runs, not the text it carries', () => {
+  expect(guardVerdictOf({}, "rg -n 'simctl boot' hooks", 'a', 'locks')).toBeNull()
+  expect(guardVerdictOf({}, 'git commit -m "fix: emulator -avd flag"', 'a', 'locks')).toBeNull()
+  expect(guardVerdictOf({}, "cat > README.md <<'EOF'\nxcrun simctl boot 1234\nEOF\ngit add README.md", 'a', 'locks')).toBeNull()
+  expect(guardVerdictOf({}, 'xcrun simctl boot "iPhone 16" && echo ok', 'a', 'locks')).toContain('needs a ios-simulator slot')
+  expect(guardVerdictOf({}, "cat <<EOF > x\nhi\nEOF\nxcrun simctl boot 1234", 'a', 'locks')).toContain('needs a ios-simulator slot')
 })

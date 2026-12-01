@@ -224,7 +224,7 @@ async function releaseSession(o: Ops, session: string): Promise<Release[]> {
 
 const apiOf = (o: Ops): MachineLocks => ({
   list: async () => withBuiltIns(await loadLocks(o)),
-  release: (resource, session, label) => release(o, resource, label === undefined ? { session } : { session, label }),
+  release: (resource, session, label) => release(o, resourceNameOf(resource), label === undefined ? { session } : { session, label }),
   releaseSession: session => releaseSession(o, session),
 })
 
