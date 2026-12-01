@@ -1,40 +1,67 @@
 # machine-locks
 
-A Claude Code mod that queues sessions for the exclusive resources of one machine: an iOS simulator, an
-Android emulator, a local database, a fixed port, build capacity. When two worktrees, two background agents
-or two sessions started by hand want the same resource, one of them waits in line instead of colliding with
-the other.
+Running several Claude Code agents on one machine? Two of them boot the iOS simulator and install over each
+other's app. Two Metro servers fight over port 8081 and one dies on "address already in use". Worktrees
+isolate the code, not the simulator, the emulator or the ports.
 
-What it adds to every session that loads it:
+machine-locks makes parallel agents take turns: the second one waits in line, and starts by itself as soon as
+the first one is done.
 
-- one tool, `mcp__machine-locks__locks`, to define, acquire and release a resource;
-- a wake-up: a queued session ends its turn, and the session that frees the slot sends it `GRANTED <resource>`
-  directly, so nobody polls;
-- slots sized by the machine: a resource can say what one slot uses in memory and cores, and slots are then
-  granted from what the machine has free, shared across every resource defined that way;
-- Bash guards: a command that needs a slot runs only in a session that holds one, and a command that acts on
-  every session's instance at once (`simctl shutdown all`, `adb kill-server`) never runs;
-- a band above the prompt with what this session holds or waits on, and buttons to release a slot or leave
-  the line;
-- cleanup: a session that exits frees its slots, and a holder whose session is gone is freed as soon as
-  someone waits on its lock.
+<!-- demo: the band above the prompt going from queued to granted, see "Recording the demo" below -->
+
+```sh
+claude plugin install machine-locks --marketplace ablause/machine-locks
+```
+
+## Quickstart: the iOS simulator
+
+1. Install with the line above, then open two new Claude Code sessions, in two worktrees or two terminals.
+2. Ask each one for work on the iOS simulator, for example "run the app on the simulator and check the login screen".
+3. The first gets the simulator. The second shows that it is queued above its prompt, ends its turn, and goes on by itself when the first one releases it.
+
+Nothing to write in `CLAUDE.md` and nothing to configure: the iOS simulator, the Android emulator and any fixed
+port (`port:8081`) work out of the box.
 
 ## Requirements
 
-- Claude Code 2.1.326 or later, which provides the mods API (`$.tool`, `$.session.send`, `$.store`, bands).
-- macOS or Linux. Memory and load come from `sysctl` and `memory_pressure` on macOS, and from `/proc` and
-  `nproc` on Linux. Without either, plain capacity counts still work and budgeted resources are not granted
-  from the machine's free memory.
+- Claude Code 2.1.326 or later.
+- macOS or Linux.
+- An interactive session, in a terminal or in the Code tab of Claude Desktop. The mod does not load under
+  `claude -p`.
+
+## What it does
+
+When two worktrees, two background agents or two sessions started by hand want the same resource of the
+machine (an iOS simulator, an Android emulator, a fixed port, a local database, build capacity), one of them
+waits in line instead of colliding with the other. Every session that loads the mod gets:
+
+- one tool, `mcp__machine-locks__locks`, to acquire and release a resource, and to define new ones;
+- a skill, `shared-resources`, that tells Claude to take its turn before it touches the simulator, the
+  emulator or a fixed port, and to release it when done;
+- a wake-up: a queued session ends its turn, and the session that frees the slot sends it `GRANTED <resource>`
+  directly, so nobody polls;
+- Bash guards: a device boot runs only in a session that holds a slot, and a command that acts on every
+  session's device at once (`simctl shutdown all`, `adb kill-server`) never runs;
+- a band above the prompt with what this session holds or waits on, and buttons to release a slot or leave
+  the line;
+- slots sized by the machine: a resource can say what one slot uses in memory and cores, and slots are then
+  granted from what the machine has free, shared across every resource defined that way;
+- cleanup: a session that exits frees its slots, and a holder whose session is gone is freed as soon as
+  someone waits on its lock.
+
+Memory and load come from `sysctl` and `memory_pressure` on macOS, and from `/proc` and `nproc` on Linux.
+Without either, plain capacity counts still work and budgeted resources are not granted from the machine's
+free memory.
 
 ## Install
 
 ```sh
-claude plugin marketplace add ablause/machine-locks
-claude plugin install machine-locks@machine-locks
+claude plugin install machine-locks --marketplace ablause/machine-locks
 ```
 
-Every session started afterwards loads the mod. To work on it from a checkout instead, add the checkout's
-folder to `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`.
+This adds the `ablause/machine-locks` marketplace and installs the mod from it. Every session started
+afterwards loads the mod. To work on it from a checkout instead, add the checkout's folder to
+`CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`.
 
 ## Use
 
