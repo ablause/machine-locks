@@ -38,13 +38,18 @@ folder to `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json`.
 
 ## Use
 
-Claude calls the tool itself once a skill, a `CLAUDE.md` line or a prompt tells it which resource a task
-needs. For example:
+Three kinds of resource work with nothing to set up, one session at a time:
 
-```text
-Before booting a simulator, acquire the ios-simulator lock through mcp__machine-locks__locks,
-and release it when you are done with the device.
-```
+| Resource           | For                                                         |
+| ------------------ | ----------------------------------------------------------- |
+| `ios-simulator`    | booting, installing on or driving an iOS simulator          |
+| `android-emulator` | starting, installing on or driving an Android emulator      |
+| `port:<number>`    | a server that must listen on that port, `port:8081` for Metro |
+
+The mod ships a skill, `shared-resources`, that tells Claude to acquire one of these before the device or the
+server, wait for `GRANTED` when queued, and release it when done; Bash also refuses a device boot without a
+slot, with the reason. Anything else (a local database, build capacity, more than one simulator at once) is
+added with `define`, and a skill, a `CLAUDE.md` line or a prompt tells Claude when a task needs it.
 
 The actions:
 
@@ -70,7 +75,7 @@ session that has held a slot for 45 minutes is asked, once per hold, whether it 
 
 ### Default guards
 
-`ios-simulator` and `android-emulator`, when defined without a guard of their own, watch the usual CLIs:
+`ios-simulator` and `android-emulator`, unless defined with a guard of their own, watch the usual CLIs:
 
 | Resource           | Needs a slot                                           | Never runs                                                     |
 | ------------------ | ------------------------------------------------------ | -------------------------------------------------------------- |
