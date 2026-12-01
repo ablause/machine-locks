@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { acquireIn, admitIn, budgetOf, builtInLockOf, linuxBudgetOf, withBuiltIns, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, HISTORY_SIZE, liveSessionsOf, longHeldOf, LONG_HOLD_MS, releaseIn, removeIn, roomOf } from '../hooks/table'
+import { acquireIn, admitIn, budgetOf, builtInLockOf, linuxBudgetOf, resourceNameOf, withBuiltIns, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, HISTORY_SIZE, liveSessionsOf, longHeldOf, LONG_HOLD_MS, releaseIn, removeIn, roomOf } from '../hooks/table'
 
 const one = { simulator: { capacity: 1, holders: [], queue: [] } }
 const a = { session: 'a', name: 'alpha', since: 0 }
@@ -202,10 +202,25 @@ test('a define replaces a built-in resource, and the table lists the built-ins n
   expect(withBuiltIns(defined)['ios-simulator']?.capacity).toBe(3)
 })
 
-test('the device guards apply before anyone defines the device', () => {
+test('a device nobody took yet asks for a slot before a boot, and refuses the commands on every device once taken', () => {
   expect(guardVerdictOf({}, 'xcrun simctl boot 1234', 'a', 'locks')).toContain('needs a ios-simulator slot. Take one first')
   expect(guardVerdictOf({}, 'emulator -avd Pixel_9', 'a', 'locks')).toContain('android-emulator')
-  expect(guardVerdictOf({}, 'xcrun simctl shutdown all', 'a', 'locks')).toContain('at once')
+  expect(guardVerdictOf({}, 'xcrun simctl shutdown all', 'a', 'locks')).toBeNull()
+  expect(guardVerdictOf({}, 'xcrun simctl openurl booted myapp://x', 'a', 'locks')).toBeNull()
   expect(guardVerdictOf({}, 'npx expo start --port 8081', 'a', 'locks')).toBeNull()
-  expect(guardVerdictOf(acquireIn({}, 'ios-simulator', a).next, 'xcrun simctl boot 1234', 'a', 'locks')).toBeNull()
+  const taken = acquireIn({}, 'ios-simulator', a).next
+  expect(guardVerdictOf(taken, 'xcrun simctl boot 1234', 'a', 'locks')).toBeNull()
+  expect(guardVerdictOf(taken, 'xcrun simctl shutdown all', 'a', 'locks')).toContain('at once')
+  expect(guardVerdictOf(taken, 'xcrun simctl boot 1234 && echo booted', 'a', 'locks')).toBeNull()
+  expect(guardVerdictOf({ 'ios-simulator': { capacity: 1, holders: [], queue: [], guard: {} } }, 'xcrun simctl boot 1234', 'a', 'locks')).toBeNull()
+})
+
+test('a port has one name, and its lock leaves the table once nobody holds or waits on it', () => {
+  expect(resourceNameOf('port:08081')).toBe('port:8081')
+  expect(builtInLockOf('port:0')).toBeNull()
+  expect(builtInLockOf('port:99999')).toBeNull()
+  const held = acquireIn({}, 'port:8081', a).next
+  expect(releaseIn(held, 'port:8081', { session: 'a' }, 1).next).toEqual({})
+  const defined = defineIn({}, 'port:5432', 2, 0).next
+  expect(releaseIn(acquireIn(defined, 'port:5432', a).next, 'port:5432', { session: 'a' }, 1).next['port:5432']?.capacity).toBe(2)
 })

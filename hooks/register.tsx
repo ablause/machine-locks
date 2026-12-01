@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 import type { MachineLocks, MachineLocksGuard as Guard, MachineLocksHold as Hold, MachineLocksHolder as Holder, MachineLocksRelease as Release, MachineLocksTable as Locks } from '../types'
-import { acquireIn, admitIn, budgetOf, builtInLockOf, withBuiltIns, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
+import { acquireIn, admitIn, budgetOf, builtInLockOf, resourceNameOf, withBuiltIns, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
 import type { AgentRow, Budget } from './table'
 import { bandModelOf } from './band'
 import { stackBands } from './bands'
@@ -223,7 +223,7 @@ async function releaseSession(o: Ops, session: string): Promise<Release[]> {
 }
 
 const apiOf = (o: Ops): MachineLocks => ({
-  list: () => loadLocks(o),
+  list: async () => withBuiltIns(await loadLocks(o)),
   release: (resource, session, label) => release(o, resource, label === undefined ? { session } : { session, label }),
   releaseSession: session => releaseSession(o, session),
 })
@@ -347,7 +347,8 @@ async function releaseFor(o: Ops, resource: string, input: Input): Promise<strin
 }
 
 async function respond(o: Ops, input: Input): Promise<string> {
-  const { action = '', resource = '', label = '' } = input
+  const { action = '', label = '' } = input
+  const resource = resourceNameOf(input.resource ?? '')
   if (action === 'list') return JSON.stringify(withBuiltIns(await loadLocks(o)), null, 1)
   if (action === 'history') return JSON.stringify(historyStatsOf(await loadHistory(o)), null, 1)
   if (resource === '') return 'resource is required'
@@ -357,7 +358,8 @@ async function respond(o: Ops, input: Input): Promise<string> {
   if (action === 'remove') {
     const session = await o.id()
     const { heldBy } = await changeLocks(o, all => removeIn(all, resource, session))
-    return heldBy.length ? `${resource} kept: another session still holds or waits on it (${heldBy.join(', ')})` : `${resource} removed`
+    if (heldBy.length) return `${resource} kept: another session still holds or waits on it (${heldBy.join(', ')})`
+    return builtInLockOf(resource) ? `${resource} is built in: back to its default, one session at a time` : `${resource} removed`
   }
   return `unknown action ${action}`
 }
@@ -474,7 +476,7 @@ export const register: Register = on => {
           holder: { type: 'string', description: 'release: the session id or name of a session that is gone, to free its slot' },
           guard: {
             type: 'object',
-            description: 'define: regular expressions matched against Bash commands. ios-simulator and android-emulator watch their device commands without one',
+            description: 'define: regular expressions matched against Bash commands. ios-simulator and android-emulator watch their device commands without one; an empty object turns that off',
             properties: {
               needs: { type: 'array', items: { type: 'string' }, description: 'commands that run only while this session holds a slot' },
               forbid: { type: 'array', items: { type: 'string' }, description: 'commands that never run: they act on every session at once' },

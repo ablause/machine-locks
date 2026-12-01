@@ -239,7 +239,10 @@ test('a fixed port queues with nothing defined, and list shows the built-in devi
   await call($, { action: 'acquire', resource: 'port:8081', label: 'metro' })
   m.as('b')
   expect(await call($, { action: 'acquire', resource: 'port:8081' })).toContain('queued, 0 ahead')
+  expect(await call($, { action: 'acquire', resource: 'port:08081' })).toContain('port:8081 queued, 0 ahead')
   expect(await call($, { action: 'acquire', resource: 'db' })).toContain('db is not defined')
+  expect(await call($, { action: 'remove', resource: 'android-emulator' })).toBe('android-emulator is built in: back to its default, one session at a time')
+  expect(Object.keys(JSON.parse(await call($, { action: 'list' })))).toEqual(['ios-simulator', 'android-emulator', 'port:8081'])
 })
 
 test('history reports what the released slots waited and held', async ($, on) => {
