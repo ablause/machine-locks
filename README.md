@@ -7,7 +7,7 @@ isolate the code, not the simulator, the emulator or the ports.
 machine-locks makes parallel agents take turns: the second one waits in line, and starts by itself as soon as
 the first one is done.
 
-<!-- demo: the band above the prompt going from queued to granted, see "Recording the demo" below -->
+![Two Claude Code sessions ask for the iOS simulator: the second is queued, then granted when the first is done](docs/demo.gif)
 
 ```sh
 claude plugin install machine-locks --marketplace ablause/machine-locks
