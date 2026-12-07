@@ -9,12 +9,29 @@ export type Work = { heavy: Heavy | null; pushes: string[][] }
 
 const MAX_DEPTH = 4
 
+/** A heredoc's opening, its delimiter in the second group. */
+const HEREDOC = /^<<(?!<)-?[ \t]*(['"\\]?)([\w.-]+)['"]?/
+
+/** Where the heredoc opened at `at` ends, or the last `<` when none opens: its body is text, whatever quotes it holds. */
+function afterHeredoc(src: string, at: number): number {
+  const opening = HEREDOC.exec(src.slice(at, at + 200))
+  if (!opening) return src.startsWith('<<<', at) ? at + 2 : at + 1
+  let line = src.indexOf('\n', at)
+  while (line >= 0) {
+    const end = src.indexOf('\n', line + 1)
+    if (src.slice(line + 1, end < 0 ? src.length : end).trim() === opening[2]) return (end < 0 ? src.length : end) - 1
+    line = end
+  }
+  return at + 1
+}
+
 /** The end of the `$(` or backtick text that starts at `from`, quotes skipped. */
 function closingOf(src: string, from: number, close: ')' | '`'): number {
   let depth = 1
   for (let i = from; i < src.length; i++) {
     const c = src[i]
     if (c === '\\') i++
+    else if (c === '<' && close === ')' && src[i + 1] === '<') i = afterHeredoc(src, i)
     else if (close === '`') {
       if (c === '`') return i
     } else if (c === "'" || c === '"') {
@@ -25,13 +42,17 @@ function closingOf(src: string, from: number, close: ')' | '`'): number {
   return src.length
 }
 
+/** A subshell's ends, in the list of commands: a `cd` inside one does not outlive it. */
+const OPEN = ['(']
+const CLOSE = [')']
+
 const isShell = (word: string | undefined) => word !== undefined && /^(?:ba|z|da|k)?sh$/.test(baseOf(word))
 const baseOf = (word: string) => word.slice(word.lastIndexOf('/') + 1)
 
 /**
  * The simple commands a shell line runs, each as its words, quotes resolved. Text the line only carries (a quoted
  * argument, a comment, a heredoc body) stays inside a word or is dropped; what a substitution or a shell reading a
- * heredoc runs is listed too.
+ * heredoc runs is listed too. OPEN and CLOSE stand around what a subshell runs.
  */
 export function simpleCommandsOf(src: string, depth = 0): string[][] {
   if (depth > MAX_DEPTH) return []
@@ -58,7 +79,7 @@ export function simpleCommandsOf(src: string, depth = 0): string[][] {
     if (!isParen && src[i] !== '`') return null
     const start = isParen ? i + 2 : i + 1
     const end = closingOf(src, start, isParen ? ')' : '`')
-    out.push(...simpleCommandsOf(src.slice(start, end), depth + 1))
+    out.push(OPEN, ...simpleCommandsOf(src.slice(start, end), depth + 1), CLOSE)
     add('$()')
     return end
   }
@@ -87,7 +108,7 @@ export function simpleCommandsOf(src: string, depth = 0): string[][] {
     } else if (c === '<' || c === '>') {
       if (word !== null && /^\d+$/.test(word)) word = null
       endWord()
-      const heredoc = /^<<(?!<)-?[ \t]*(['"]?)([\w.-]+)\1/.exec(src.slice(i, i + 200))
+      const heredoc = HEREDOC.exec(src.slice(i, i + 200))
       if (heredoc) {
         heredocs.push({ delimiter: heredoc[2] as string, isRun: words.some(isShell) })
         i += heredoc[0].length - 1
@@ -106,7 +127,10 @@ export function simpleCommandsOf(src: string, depth = 0): string[][] {
         i += body.join('\n').length + (body.length > 0 ? 1 : 0) + (last < 0 ? 0 : (lines[last] as string).length)
       }
       heredocs = []
-    } else if (';&|()'.includes(c)) endCommand()
+    } else if (c === '(' || c === ')') {
+      endCommand()
+      out.push(c === '(' ? OPEN : CLOSE)
+    } else if (';&|'.includes(c)) endCommand()
     else if (c === ' ' || c === '\t' || c === '\r') endWord()
     else add(c)
   }
@@ -116,7 +140,9 @@ export function simpleCommandsOf(src: string, depth = 0): string[][] {
 
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time'])
 const WRAPPERS = new Set(['command', 'exec', 'builtin', 'nohup', 'caffeinate', 'nice', 'ionice', 'taskpolicy', 'env', 'sudo', 'stdbuf', 'xvfb-run', 'timeout', 'gtimeout', 'unbuffer', 'arch', 'xargs', 'npx', 'bunx', 'pnpx', 'cross-env'])
-const WRAPPER_VALUES = new Set(['-u', '-c', '-k', '-s', '-I', '-p', '--package', '--signal'])
+/** The wrapper options that take a value of their own, by wrapper. */
+const WRAPPER_VALUES: Record<string, readonly string[]> = { env: ['-u'], sudo: ['-u'], taskpolicy: ['-c'], timeout: ['-k', '-s', '--signal'], gtimeout: ['-k', '-s', '--signal'], xargs: ['-I'], npx: ['-p', '--package'], bunx: ['-p', '--package'] }
+const RUNNER_VALUES = new Set(['--with', '--extra', '--group', '--python', '-p', '--project', '--directory', '--env-file', '-e', '-c', '--config'])
 /** `uv run pytest`, `bundle exec rspec`: what follows the second word is the command. */
 const RUNNERS: Record<string, string> = { uv: 'run', poetry: 'run', pipenv: 'run', hatch: 'run', bundle: 'exec', mise: 'exec', doppler: 'run', op: 'run', infisical: 'run' }
 const ASSIGNMENT = /^[A-Za-z_]\w*\+?=/
@@ -128,13 +154,15 @@ function unwrap(words: readonly string[]): string[] {
     const head = rest[0]
     if (head === undefined) return []
     const name = baseOf(head)
-    if (KEYWORDS.has(head) || ASSIGNMENT.test(head)) rest = rest.slice(1)
+    if (name === 'command' && /^-[vV]$/.test(rest[1] ?? '')) return []
+    if (KEYWORDS.has(head) || ASSIGNMENT.test(head)) rest = rest.slice(head === 'time' && rest[1] === '-p' ? 2 : 1)
     else if (WRAPPERS.has(name)) {
       rest = rest.slice(1)
-      while (rest[0] !== undefined && (/^-/.test(rest[0]) || /^\d+(?:\.\d+)?[smhd]?$/.test(rest[0]) || ASSIGNMENT.test(rest[0]))) rest = rest.slice(WRAPPER_VALUES.has(rest[0]) ? 2 : 1)
+      while (rest[0] !== undefined && (/^-/.test(rest[0]) || /^\d+(?:\.\d+)?[smhd]?$/.test(rest[0]) || ASSIGNMENT.test(rest[0]))) rest = rest.slice(WRAPPER_VALUES[name]?.includes(rest[0]) ? 2 : 1)
     } else if (rest.length > 1 && (RUNNERS[name] === rest[1] || name === 'dotenv')) {
       const dashes = rest.indexOf('--')
       rest = dashes > 0 ? rest.slice(dashes + 1) : rest.slice(name === 'dotenv' ? 1 : 2)
+      while (rest[0]?.startsWith('-')) rest = rest.slice(RUNNER_VALUES.has(rest[0]) ? 2 : 1)
     } else return rest
   }
 }
@@ -156,7 +184,7 @@ function isFewFiles(args: readonly string[]): boolean {
 
 const NARROW_NAMES = new Set(['typecheck', 'typechecks', 'types', 'type', 'tsc', 'typescript'])
 const WIDE_NAMES = new Set(['test', 'tests', 'unit', 'e2e', 'integration', 'spec', 'coverage', 'build', 'builds', 'compile', 'bundle', 'check', 'checks', 'verify', 'validate', 'ci'])
-const LIGHT_NAMES = new Set(['watch', 'dev', 'start', 'serve', 'server', 'preview', 'ui', 'open', 'clean', 'format', 'fmt', 'prettier', 'install', 'seed', 'migrate', 'generate', 'report'])
+const LIGHT_NAMES = new Set(['watch', 'dev', 'start', 'serve', 'server', 'preview', 'ui', 'open', 'clean', 'format', 'fmt', 'prettier', 'install', 'seed', 'migrate', 'generate', 'report', 'lint'])
 
 const partsOf = (name: string) => name.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase().split(/[^a-z0-9]+/)
 
@@ -179,6 +207,11 @@ const sub = (...names: string[]): Rule => args => wideIf(startsWith(args, names)
 const typecheck: Rule = args => (args.some(a => ['-w', '-v', '-watch'].includes(a) || /\.(?:[cm]?tsx?|py)$/.test(a)) ? null : 'narrow')
 const gradle: Rule = args => wideIf(named(args).some(a => /(?:build|assemble|bundle|test|check|compile|install|lint|connected)/i.test(a)))
 const maven: Rule = args => wideIf(hasAny(args, ['compile', 'test', 'package', 'verify', 'install', 'deploy']))
+
+/** `build` in `docker compose -f a.yml build api`. */
+const dockerCommandOf = (args: readonly string[]) => args.filter((a, i) => !a.startsWith('-') && !/^(?:-f|--file|-p|--project-name|--profile|--env-file|--builder)$/.test(args[i - 1] ?? ''))[1] ?? ''
+
+const isHeavyMake = (targets: readonly string[]) => targets.length === 0 || targets.some(t => t === 'all' || weightOfName(t) !== null)
 
 /** The targets of a make line; with none, make builds its default. */
 const makeTargetsOf = (args: readonly string[]) => args.filter((a, i) => !a.startsWith('-') && !ASSIGNMENT.test(a) && !['-C', '-f', '-j'].includes(args[i - 1] ?? ''))
@@ -218,7 +251,7 @@ const RULES: Record<string, Rule> = {
   'react-router': sub('build', 'typecheck'),
   ng: sub('build', 'test'),
   parcel: sub('build'),
-  webpack: args => wideIf(!startsWith(args, ['serve', 'watch'])),
+  webpack: args => wideIf(!startsWith(args, ['serve', 'watch']) && !args.includes('-w')),
   rollup: args => wideIf(!args.includes('-w') && args.length > 0),
   tsup: () => 'wide',
   storybook: sub('build'),
@@ -249,8 +282,8 @@ const RULES: Record<string, Rule> = {
   ctest: () => 'wide',
   ninja: () => 'wide',
   bazel: sub('build', 'test'),
-  make: args => wideIf(!args.includes('-n') && makeTargetsOf(args).every(t => t === 'all' || weightOfName(t) !== null)),
-  docker: args => wideIf(startsWith(args, ['build']) || (startsWith(args, ['buildx', 'compose']) && hasAny(args, ['build', 'bake']))),
+  make: args => wideIf(!args.includes('-n') && isHeavyMake(makeTargetsOf(args))),
+  docker: args => wideIf(startsWith(args, ['build']) || (startsWith(args, ['buildx', 'compose']) && ['build', 'bake'].includes(dockerCommandOf(args)))),
 }
 
 const MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun'])
@@ -305,12 +338,14 @@ const heavyOfScript = (file: string): Heavy | null => {
 function heavyOf(words: readonly string[]): Heavy | null {
   const [head, ...args] = unwrap(words)
   if (head === undefined) return null
-  const name = baseOf(head)
+  // `npx vitest@latest` runs vitest.
+  const name = baseOf(head).replace(/(.)@.*$/, '$1')
   if (MANAGERS.has(name)) return heavyOfManager(name, args)
   if (/^python[\d.]*$/.test(name)) return args[0] === '-m' ? heavyOf(args.slice(1)) : null
   const rule = Object.hasOwn(RULES, name) ? RULES[name] : undefined
   if (rule) return heavyOfTool(startsWith(args, ['build', 'test', 'run', 'check']) ? `${name} ${named(args)[0]}` : name, args, rule)
-  return heavyOfScript(isShell(head) ? (named(args)[0] ?? '') : head)
+  if (isShell(head)) return args.includes('-n') ? null : heavyOfScript(named(args)[0] ?? '')
+  return heavyOfScript(head)
 }
 
 /** The `-C` folders and the subcommand of a git command line. */
@@ -328,12 +363,16 @@ function gitOf(args: readonly string[]): { dirs: string[]; rest: string[] } {
 export function workOf(command: string, depth = 0): Work {
   let heavy: Heavy | null = null
   const pushes: string[][] = []
-  const cds: string[] = []
+  let cds: string[] = []
+  const outer: string[][] = []
   const keep = (found: Heavy | null) => {
     if (found && (!heavy || (heavy.weight === 'narrow' && found.weight === 'wide'))) heavy = found
   }
   if (depth > MAX_DEPTH) return { heavy, pushes }
   for (const words of simpleCommandsOf(command)) {
+    if (words === OPEN) outer.push([...cds])
+    if (words === CLOSE) cds = outer.pop() ?? cds
+    if (words === OPEN || words === CLOSE) continue
     const [head = '', ...args] = unwrap(words)
     const name = baseOf(head)
     const inline = name === 'eval' ? args.join(' ') : isShell(head) ? args[args.findIndex(a => /^-[a-z]*c$/.test(a)) + 1 || args.length] : undefined
