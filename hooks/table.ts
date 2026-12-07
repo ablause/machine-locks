@@ -237,11 +237,21 @@ export function longHeldOf(all: Locks, session: string, now: number, alerted: Re
 export type AgentRow = { sessionId?: string; name?: string; state?: string | null }
 
 /** A failed background session never runs again on its own; a paused one comes back on a message, so it still holds. */
-export const liveSessionsOf = (rows: readonly AgentRow[]) => new Set(rows.filter(r => r.sessionId && r.state !== 'failed').map(r => r.sessionId as string))
+const isFailed = (row: AgentRow) => row.state === 'failed'
 
-/** The holders of a lock someone waits on whose session is gone: nobody would ever release their slot. */
-export function deadHoldersOf(all: Locks, live: ReadonlySet<string>): { resource: string; holder: Holder }[] {
-  return Object.entries(all).flatMap(([resource, lock]) => (lock.queue.length === 0 ? [] : lock.holders.filter(h => !live.has(h.session)).map(holder => ({ resource, holder }))))
+export const liveSessionsOf = (rows: readonly AgentRow[]) => new Set(rows.filter(r => r.sessionId && !isFailed(r)).map(r => r.sessionId as string))
+
+/**
+ * The holders nobody would ever release. A failed session's slot is freed whether or not someone waits on it. A
+ * session that is not listed may only have had its process stopped between two turns by the app that hosts it, so
+ * its slot is freed once someone waits.
+ */
+export function deadHoldersOf(all: Locks, rows: readonly AgentRow[]): { resource: string; holder: Holder }[] {
+  const live = liveSessionsOf(rows)
+  const failed = new Set(rows.filter(isFailed).map(r => r.sessionId))
+  return Object.entries(all).flatMap(([resource, lock]) =>
+    lock.holders.filter(h => !live.has(h.session) && (lock.queue.length > 0 || failed.has(h.session))).map(holder => ({ resource, holder })),
+  )
 }
 
 const DEVICE_SCRIPT = String.raw`(?:scripts/device|\$D|\bdevice)\s+up\s+`

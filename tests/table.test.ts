@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { acquireIn, admitIn, budgetOf, builtInLockOf, linuxBudgetOf, resourceNameOf, withBuiltIns, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, HISTORY_SIZE, liveSessionsOf, longHeldOf, LONG_HOLD_MS, releaseIn, removeIn, roomOf } from '../hooks/table'
+import { acquireIn, admitIn, budgetOf, builtInLockOf, linuxBudgetOf, resourceNameOf, withBuiltIns, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, HISTORY_SIZE, longHeldOf, LONG_HOLD_MS, releaseIn, removeIn, roomOf } from '../hooks/table'
 
 const one = { simulator: { capacity: 1, holders: [], queue: [] } }
 const a = { session: 'a', name: 'alpha', since: 0 }
@@ -106,10 +106,15 @@ test('a long hold is reported once, to its own session only', () => {
   expect(longHeldOf(held, 'b', LONG_HOLD_MS + 60_000, {})).toEqual([])
 })
 
-test('a holder whose session is gone or failed is dead only where someone waits', () => {
-  const live = liveSessionsOf([{ sessionId: 'b', state: 'blocked' }, { sessionId: 'c', state: 'failed' }])
-  const waited = { simulator: { capacity: 1, holders: [a], queue: [b] }, db: { capacity: 1, holders: [{ ...a, session: 'z' }], queue: [] } }
-  expect(deadHoldersOf(waited, live)).toEqual([{ resource: 'simulator', holder: a }])
+test('a failed session loses its slot at once, one that is only not listed once someone waits', () => {
+  const rows = [{ sessionId: 'b', state: 'blocked' }, { sessionId: 'failed', state: 'failed' }]
+  const failed = { ...a, session: 'failed' }
+  const all = {
+    simulator: { capacity: 1, holders: [a], queue: [b] },
+    db: { capacity: 2, holders: [a, b], queue: [] },
+    build: { capacity: 1, holders: [failed], queue: [] },
+  }
+  expect(deadHoldersOf(all, rows)).toEqual([{ resource: 'simulator', holder: a }, { resource: 'build', holder: failed }])
 })
 
 const devices = {

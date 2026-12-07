@@ -237,13 +237,13 @@ async function machineBudget(o: Ops): Promise<Budget | null> {
   return linuxBudgetOf(loadavg.stdout, nproc.stdout, meminfo.stdout)
 }
 
-/** A holder whose session is gone never releases: when someone waits on its lock, its slot goes to the next in line. */
+/** A holder whose session is gone never releases: its slot is freed here, and goes to the next in line. */
 async function freeDead(o: Ops): Promise<void> {
   const all = await loadLocks(o)
-  if (!Object.values(all).some(l => l.queue.length > 0)) return
+  if (!Object.values(all).some(l => l.holders.length > 0)) return
   const rows = await agentRows(o)
   if (!rows) return
-  for (const { resource, holder } of deadHoldersOf(all, liveSessionsOf(rows))) {
+  for (const { resource, holder } of deadHoldersOf(all, rows)) {
     o.log(`machine-locks: ${nameOf(holder)} is gone, its ${resource} slot is released`)
     await release(o, resource, { session: holder.session, label: holder.label ?? '' })
   }

@@ -47,8 +47,8 @@ waits in line instead of colliding with the other. Every session that loads the 
   the line;
 - slots sized by the machine: a resource can say what one slot uses in memory and cores, and slots are then
   granted from what the machine has free, shared across every resource defined that way;
-- cleanup: a session that exits frees its slots, and a holder whose session is gone is freed as soon as
-  someone waits on its lock.
+- cleanup: a session that exits frees its slots, a background session that failed loses its slots within
+  minutes, and any other holder whose session is gone is freed once someone waits on its lock.
 
 Memory and load come from `sysctl` and `memory_pressure` on macOS, and from `/proc` and `nproc` on Linux.
 Without either, plain capacity counts still work and budgeted resources are not granted from the machine's
