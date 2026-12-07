@@ -42,3 +42,10 @@ other session wait.
 - A device boot command run without a slot is refused with the reason; acquire, then run it again.
 - A port: acquire `port:<number>` before starting the server, and pin the server to that port. When a port is
   already in use by a process outside any session, report it instead of killing the process.
+
+## Test suites, typechecks and builds
+
+These need no acquire. Bash holds each one back until the machine has room, then runs it, so a suite or a push can
+take minutes to start while other sessions work: let it wait, and do not retry it another way. When Bash answers
+that a command has not run yet, run the same command again: it keeps its place. To check one change, run its test
+file alone, which never waits.

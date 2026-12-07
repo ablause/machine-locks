@@ -4,6 +4,8 @@ Running several Claude Code agents on one machine? Two of them boot the iOS simu
 other's app. Two Metro servers fight over port 8081 and one dies on "address already in use". Worktrees
 isolate the code, not the simulator, the emulator or the ports.
 
+And when several of them start their test suites, typechecks or builds in the same minute, the machine freezes.
+
 machine-locks makes parallel agents take turns: the second one waits in line, and starts by itself as soon as
 the first one is done.
 
@@ -24,10 +26,10 @@ port (`port:8081`) work out of the box.
 
 ## Requirements
 
-- Claude Code 2.1.326 or later.
+- Claude Code 2.1.333 or later.
 - macOS or Linux.
-- An interactive session, in a terminal or in the Code tab of Claude Desktop. The mod does not load under
-  `claude -p`.
+- An interactive session, in a terminal or in the Code tab of Claude Desktop, for a queued session to be woken
+  by its `GRANTED`. Heavy commands also take turns under `claude -p`.
 
 ## What it does
 
@@ -43,6 +45,8 @@ waits in line instead of colliding with the other. Every session that loads the 
 - Bash guards: booting or creating a device (`simctl boot`, `simctl create`, `emulator -avd`) runs only in a
   session that holds a slot, and a command that acts on every session's device at once (`simctl shutdown all`,
   `adb kill-server`) is refused while another session uses that device;
+- heavy commands that wait for room: a test suite, a typecheck, a build or a `git push` that runs them starts
+  only when the machine can take it, with nothing to acquire ([Heavy commands](#heavy-commands));
 - a band above the prompt with what this session holds or waits on, and buttons to release a slot or leave
   the line;
 - slots sized by the machine: a resource can say what one slot uses in memory and cores, and slots are then
@@ -118,12 +122,50 @@ The guard reads the command text, leaving out quoted strings and heredoc bodies,
 message that names a boot command runs. It stops a slip, not a script that boots a device on its own, and a
 guard that fails lets the command run.
 
+## Heavy commands
+
+Across every session of the machine, whatever the project, Bash holds a heavy command back until the machine has
+room, then runs it. Claude sees a command that takes longer to answer; the status line says what it waits for.
+
+| Counts as   | Commands                                                                                          |
+| ----------- | ------------------------------------------------------------------------------------------------- |
+| a suite     | `vitest`, `jest`, `playwright test`, `pytest`, `rspec`, `phpunit`, `go test ./...`, `cargo test`, `bun test` and others |
+| a build     | `next build`, `vite build`, `turbo`, `nx`, `xcodebuild`, `expo run:ios`, `gradlew`, `cargo build`, `make`, `docker build` and others |
+| a typecheck | `tsc`, `vue-tsc`, `pyright`, `mypy` and others                                                    |
+| by its name | a package script, make target or shell script such as `test:unit`, `type-check`, `build`          |
+| a push      | `git push` in a repository with a `pre-push` hook, unless the hook only serves Git LFS            |
+
+- At most two suites, builds or pushes run at once. A typecheck takes a sixth of the machine: six at once, or
+  three beside a suite.
+- A command starts beside another only if the load stays under 1.5 per core and a fifth of the memory stays free.
+  One started less than 90 seconds ago counts in full, so sessions that start together do not all get in before
+  the load moves.
+- Commands start in the order they asked. With no heavy command running, the first in line waits at most a minute
+  for a machine kept busy by something else, so the line always moves.
+- A command keeps its place until it ends, in the background too. A session that dies loses its place, running or
+  waiting. After 15 minutes a command no longer takes a place, so one that hangs or turns into a server does not
+  block the others.
+- A command that has waited 15 minutes is handed back to Claude, which runs it again and keeps its place.
+
+Not held back: a run on one to three named test files, `--watch`, `--help` and `--list`, dev servers, linters,
+installs, and text that only names a command (a search, a commit message). The command text decides, so a script
+with another name that runs a suite, a command run by another tool than Bash, and what you type in your own
+terminal start at once; their load still counts. If the line cannot be read, commands run.
+
+To turn it off on the whole machine, ask Claude to "define heavy-commands with capacity 0". Another capacity
+changes how many suites or builds run at once, "remove heavy-commands" goes back to the default, and `list` shows
+what runs and what waits.
+
 ## How it works
 
 The table lives in the mod store that every session on the machine shares. `$.store` has no compare-and-set
 across processes, so every change holds `/tmp/claude-machine-locks.mutex`, created by `mkdir`; one left by a
 session killed mid-change is taken over after ten seconds. The pure logic (queue, budget, guards, history)
 is in `hooks/table.ts`; `hooks/register.tsx` wires it to the tool, the hooks and the band.
+
+Heavy commands have a line of their own, so that a session holding a device never waits on one that waits for
+that device. It is one key of the store, changed by compare-and-set. `hooks/commands.ts` reads what a command
+runs, `hooks/heavy.ts` decides who starts, and `hooks/turn.ts` waits.
 
 Other mods can read and change the table through `$.machineLocks` (`list`, `release`, `releaseSession`),
 typed by `types/index.d.ts`, for instance to draw the locks on a board or to free a task's slots when its
