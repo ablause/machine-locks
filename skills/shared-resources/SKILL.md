@@ -47,5 +47,7 @@ other session wait.
 
 These need no acquire. Bash holds each one back until the machine has room, then runs it, so a suite or a push can
 take minutes to start while other sessions work: let it wait, and do not retry it another way. When Bash answers
-that a command has not run yet, run the same command again: it keeps its place. To check one change, run its test
+that a command has not run yet, run the same command again: it keeps its place. A command run in the background
+is answered at once when there is no room, with a loop to put in front of it: run it again that way, in the
+background, and go on with other work. To check one change, run its test
 file alone, which never waits.

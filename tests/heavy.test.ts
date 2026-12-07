@@ -3,7 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import type { Weight } from '../hooks/commands'
-import { ALONE_WAIT_MS, COUNTED_MS, heavyStateOf, tryStart, UNSEEN_MS, WARMING_MS } from '../hooks/heavy'
+import { ALONE_WAIT_MS, COUNTED_MS, heavyStateOf, movedTo, processesOf, tryStart, UNSEEN_MS, WARMING_MS, withUsage } from '../hooks/heavy'
 import type { HeavyState, Waiting } from '../hooks/heavy'
 import type { Budget } from '../hooks/table'
 
@@ -79,6 +79,33 @@ test('the same command asked again takes back the place it left', () => {
   expect(round({ ...waited.state, running: [] }, [again], now).pids).toEqual([5])
 })
 
+/** A background build looked at every fifteen seconds, its processes as `at(second)` answers them: when its place is freed, if it is. */
+function freedAt(at: (second: number) => string): number | null {
+  let state = movedTo(round(empty, [asks(1)], 0).state, 'w1', 10)
+  for (let second = 15; second <= 600; second += 15) {
+    state = withUsage(state, processesOf(at(second)), second * 1000)
+    if (state.running.length === 0) return second
+  }
+  return null
+}
+const clockOf = (seconds: number) => `${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(2).padStart(5, '0')}`
+
+test('a build that leaves its dev server open gives its place back a minute after the work ends', () => {
+  const server = (second: number) => `10 1 0:00.10 /bin/zsh -c x\n11 10 ${clockOf(Math.min(second, 120) * 4 + second * 0.03)} node metro\n99 1 ${clockOf(second * 8)} other`
+  expect(freedAt(server)).toBe(180)
+})
+
+test('a command at work keeps its place, through short-lived processes or a build that runs elsewhere', () => {
+  expect(freedAt(second => `10 1 0:00.10 zsh\n11 10 ${clockOf(second)} node vitest`)).toBeNull()
+  expect(freedAt(second => `10 1 0:00.10 zsh\n${1000 + second} 10 0:04.00 clang a.c`)).toBeNull()
+  expect(freedAt(() => '10 1 0:00.10 zsh\n11 10 0:01.00 /usr/bin/xcodebuild build')).toBeNull()
+  expect(freedAt(() => '10 1 0:00.10 zsh\n11 10 0:01.00 /jdk/bin/java -cp gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain assemble')).toBeNull()
+})
+
+test('process times are read in every form ps writes them', () => {
+  expect(processesOf('  1 0 1:02.50 a\n2 1 01:00:01 /b/c d\n3 1 2-00:00:00 e\nnoise').map(p => [p.pid, p.seconds, p.program])).toEqual([[1, 62.5, 'a'], [2, 3601, 'c'], [3, 172_800, 'e']])
+})
+
 /** Several sessions of one machine on one store: each Bash call is made by the session `as` named, its command ending when the test says. */
 function machine(on: On) {
   const clock = mock.clock(on, { now: 1_000_000 })
@@ -105,10 +132,15 @@ function machine(on: On) {
   on('ui.status', () => ({ value: undefined }) as never)
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: String(pid) } }) as never)
   let hasPushHook = false
+  const gates = new Set<string>()
+  /** Stretches the waits between two polls: a long wait in fewer steps. */
+  const poll = { pace: 1 }
   on('process.run', async (_$, e) => {
     const done = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     const [program = '', , script = ''] = e.argv
-    if (program === 'sleep') await clock.sleep(Number(e.argv[1]) * 1000)
+    if (program === 'sleep') await clock.sleep(Number(e.argv[1]) * 1000 * poll.pace)
+    if (program === 'touch') gates.add(e.argv[1] ?? '')
+    if (program === 'rm') gates.delete(e.argv[2] ?? '')
     if (program === 'sysctl') return done('{ 3.00 3.00 3.00 }\n18\n51539607552\n')
     if (program === 'memory_pressure') return done('System-wide memory free percentage: 70%')
     if (script.includes('kill -0')) return done([...e.argv.slice(4).filter(p => !dead.has(Number(p))), 'end'].join('\n'))
@@ -128,13 +160,15 @@ function machine(on: On) {
     dead,
     started,
     outage,
+    gates,
+    poll,
     background,
     pushHook: () => void (hasPushHook = true),
     end: (name: string, result: unknown = { stdout: '' }) => ends.get(name)?.(result),
     /** Starts `command` in session `session`, and steps far enough for its first try. */
-    bash: async ($: Engine, session: number, command: string) => {
+    bash: async ($: Engine, session: number, command: string, isBackground = false) => {
       pid = session
-      const call = $.tool.run({ tool: 'Bash', command, description: `s${session}` } as never) as Promise<{ deny?: string }>
+      const call = $.tool.run({ tool: 'Bash', command, description: `s${session}`, ...(isBackground ? { run_in_background: true } : {}) } as never) as Promise<{ deny?: string }>
       await clock.advance(0)
       return { call }
     },
@@ -185,17 +219,60 @@ test('a background command keeps its place until its own shell ends', async ($, 
   expect(m.started).toEqual(['s1', 's2', 's3'])
 })
 
-test('a wait past fifteen minutes is handed back to Claude, and the command keeps its place', { timeoutMs: 60_000 }, async ($, on) => {
+test('a background call with no room is answered at once, then waits behind its gate while its agent works', async ($, on) => {
+  const m = machine(on)
+  for (const s of [1, 2]) await m.bash($, s, 'pnpm test')
+  const refused = (await (await m.bash($, 3, 'pnpm build', true)).call).deny ?? ''
+  expect(refused).toContain('not started')
+  const loop = /while \[.*done;/.exec(refused)?.[0] ?? ''
+  await m.bash($, 4, 'pnpm test')
+  const { call } = await m.bash($, 3, `${loop} pnpm build`, true)
+  expect(m.started).toEqual(['s1', 's2', 's3'])
+  m.end('s3', { stdout: '', backgroundTaskId: 'b3', backgroundOutputPath: '/tmp/b3.output' })
+  await call
+  m.poll.pace = 10
+  await m.clock.advance(5 * 60_000)
+  m.poll.pace = 1
+  await m.clock.advance(20_000)
+  expect(m.gates.size).toBe(1)
+  m.end('s1')
+  await m.clock.advance(4000)
+  expect(m.gates.size).toBe(0)
+  expect(m.heavy().running.map(r => [r.session, r.pid])).toEqual([['s2', 2], ['s3', 900]])
+  expect(m.started).toEqual(['s1', 's2', 's3'])
+  m.dead.add(900)
+  await m.clock.advance(4000)
+  expect(m.started).toEqual(['s1', 's2', 's3', 's4'])
+})
+
+test('a task stopped behind its gate leaves the line', async ($, on) => {
+  const m = machine(on)
+  for (const s of [1, 2]) await m.bash($, s, 'pnpm test')
+  const refused = (await (await m.bash($, 3, 'pnpm build', true)).call).deny ?? ''
+  const { call } = await m.bash($, 3, `${/while \[.*done;/.exec(refused)?.[0]} pnpm build`, true)
+  m.end('s3', { stdout: '', backgroundTaskId: 'b3', backgroundOutputPath: '/tmp/b3.output' })
+  await call
+  await m.clock.advance(4000)
+  expect(m.heavy().waiting).toHaveLength(1)
+  m.dead.add(900)
+  await m.clock.advance(6000)
+  expect(m.heavy().waiting).toEqual([])
+  expect(m.gates.size).toBe(0)
+})
+
+test('a wait past fifteen minutes is handed back to Claude, and the command keeps its place', async ($, on) => {
   const m = machine(on)
   for (const s of [1, 2, 3, 4]) await m.bash($, s, 'pnpm test')
   const { call } = await m.bash($, 5, 'pnpm test')
+  m.poll.pace = 10
   await m.clock.advance(10 * 60_000)
   m.end('s1')
   m.end('s2')
-  await m.clock.advance(4000)
+  await m.clock.advance(40_000)
   expect(m.started).toEqual(['s1', 's2', 's3', 's4'])
   await m.clock.advance(5 * 60_000)
   expect((await call).deny).toContain('keeps its place in line')
+  m.poll.pace = 1
   await m.bash($, 6, 'pnpm test')
   await m.clock.advance(4000)
   await m.bash($, 5, 'pnpm test')

@@ -1,6 +1,6 @@
 import { workOf } from './commands'
 import type { Heavy } from './commands'
-import { capacityOf, fingerprintOf, HEAVY_KEY, heavyStateOf, isFirst, lineOf, movedTo, SEEN_EVERY_MS, steppedOut, tryStart, without } from './heavy'
+import { capacityOf, fingerprintOf, HEAVY_KEY, heavyStateOf, isFirst, isUsageDue, lineOf, movedTo, processesOf, SEEN_EVERY_MS, steppedOut, tryStart, withUsage, without } from './heavy'
 import type { HeavyState, Waiting } from './heavy'
 import type { Budget } from './table'
 
@@ -47,9 +47,17 @@ async function aliveOf(o: TurnOps, pids: readonly number[]): Promise<Set<number>
   return new Set(checked.stdout.split('\n').map(Number).filter(Boolean))
 }
 
+/** A look at what the background commands use, when one is due. */
+async function lookedAt(o: TurnOps, state: HeavyState, now: number): Promise<HeavyState> {
+  if (!isUsageDue(state, now)) return state
+  const ps = await o.run(['ps', '-axo', 'pid=,ppid=,time=,command='], 10_000).catch(() => null)
+  return ps?.exitCode === 0 ? withUsage(state, processesOf(ps.stdout), now) : state
+}
+
 // Husky points Git at a folder of stubs, one per hook, that call the project's own hook when there is one. A hook
-// that only uploads Git LFS files runs no suite.
+// that only uploads Git LFS files runs no suite. A folder named by a variable cannot be read here: its push waits.
 const PUSH_HOOK = `for d in "$@"; do
+  case "$d" in *'$'*) exit 0;; esac
   case "$d" in "~"*) d="$HOME\${d#?}";; esac
   cd "$d" 2>/dev/null || exit 1
 done
@@ -72,12 +80,49 @@ export async function heavyWorkOf(o: TurnOps, command: string): Promise<Heavy | 
 
 export type Turn = { kind: 'run'; id?: string } | { kind: 'handback'; text: string } | { kind: 'aborted' }
 
+/**
+ * A command that starts with this loop is a background task that waits by itself while its gate, a file, exists. Claude
+ * writes the loop, told to by `takeTurn`: a hook that changed the command would change what its permissions were asked for.
+ */
+const GATE_PREFIX = '/tmp/claude-machine-locks-room-'
+const gateLoopOf = (id: string) => `while [ -e ${GATE_PREFIX}${id} ]; do sleep 1; done;`
+const GATED = new RegExp(`^\\s*while \\[ -e (${GATE_PREFIX}[\\w-]+) \\]; do sleep 1; done(?:;|\\s*&&|\\s*\\n)\\s*`)
+
+/** The gate a command waits on and the command behind it. */
+export const gatedOf = (command: string): { gate: string; command: string } | null => {
+  const found = GATED.exec(command)
+  return found ? { gate: found[1] as string, command: command.slice(found[0].length) } : null
+}
+
+/** Opens the gates no session has touched for a minute: the one that held it is gone, and its command would wait forever. */
+export const openLostGates = (o: Pick<TurnOps, 'run'>) => o.run(['find', '/tmp/', '-maxdepth', '1', '-name', `${GATE_PREFIX.slice('/tmp/'.length)}*`, '-mmin', '+1', '-delete'], 5000).catch(() => null)
+
+export type Ask = {
+  heavy: Heavy
+  command: string
+  agent: string | undefined
+  isAborted: () => boolean
+  /** A background call is answered at once when there is no room, so that its agent goes on working. */
+  isBackground?: boolean
+  /** Set for a command that already waits behind its gate: it waits as long as it takes, and this runs as it does. */
+  stillWaiting?: () => Promise<void>
+}
+
 const textOf = (heavy: Heavy, ahead: number) => `${heavy.name} waits for room on this machine${ahead > 0 ? `, ${ahead} ahead` : ''}`
 
 let asked = 0
 
-/** Waits until the machine has room for `heavy`; `isAborted` turns true when the person interrupts. */
-export async function takeTurn(o: TurnOps, heavy: Heavy, command: string, agent: string | undefined, isAborted: () => boolean): Promise<Turn> {
+/** What each waiting command of this session shows: the status line is one, and keeps the last that still waits. */
+const statuses = new Map<string, string>()
+function show(o: TurnOps, id: string, text: string | undefined): void {
+  if (statuses.get(id) === text) return
+  if (text === undefined) statuses.delete(id)
+  else statuses.set(id, text)
+  o.status([...statuses.values()].pop())
+}
+
+/** Waits until the machine has room for a heavy command; `isAborted` turns true when the person interrupts. */
+export async function takeTurn(o: TurnOps, { heavy, command, agent, isAborted, isBackground, stillWaiting }: Ask): Promise<Turn> {
   if (capacityOf(heavyStateOf(await o.get(HEAVY_KEY))) === 0) return { kind: 'run' }
   const start = await o.now()
   const session = await o.id()
@@ -95,7 +140,6 @@ export async function takeTurn(o: TurnOps, heavy: Heavy, command: string, agent:
   }
   let workedAt = start
   let writtenAt = 0
-  let shown: string | undefined
   try {
     for (;;) {
       if (isAborted()) {
@@ -114,8 +158,8 @@ export async function takeTurn(o: TurnOps, heavy: Heavy, command: string, agent:
           const tried = await changeHeavy(o, async current => {
             const alive = (await aliveOf(o, [...current.running, ...current.waiting].map(e => e.pid))).add(pid)
             // Only the first in line measures the machine: the others would not start whatever it says.
-            const budget = isFirst(current, me, alive, now) ? await o.budget() : null
-            return tryStart(current, me, alive, budget, now)
+            if (!isFirst(current, me, alive, now)) return tryStart(current, me, alive, null, now)
+            return tryStart(await lookedAt(o, current, now), me, alive, await o.budget(), now)
           })
           if (tried?.isStarted) return { kind: 'run', id: me.id }
           if (tried) {
@@ -125,14 +169,18 @@ export async function takeTurn(o: TurnOps, heavy: Heavy, command: string, agent:
           }
         }
         workedAt = now
-        const text = textOf(heavy, Math.max(0, ahead))
-        if (text !== shown) o.status((shown = text))
+        if (isBackground) {
+          await stepOut(o, me.id, now)
+          return { kind: 'handback', text: `machine-locks: not started, there is no room on this machine for "${heavy.name}" yet. To go on working while it waits its turn, run the same command again in the background with this in front of it: ${gateLoopOf(me.id)}` }
+        }
+        show(o, me.id, textOf(heavy, Math.max(0, ahead)))
+        await stillWaiting?.()
       } catch (error) {
         o.log(`machine-locks heavy: ${String(error)}`)
         if (now - workedAt > BROKEN_MS) return { kind: 'run' }
       }
-      if (now - start > HANDBACK_MS) {
-        await changeHeavy(o, state => ({ next: steppedOut(state, me.id, now) })).catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+      if (now - start > HANDBACK_MS && !stillWaiting) {
+        await stepOut(o, me.id, now)
         return { kind: 'handback', text: `machine-locks: this command has not run yet. The machine has been too busy for "${heavy.name}" for ${Math.round((now - start) / 60_000)} minutes. Run the same command again to go on waiting: it keeps its place in line. Do not split it or run it another way.` }
       }
       // An interruption rejects the wait under way. Any other failure leaves no way to wait, so the command runs.
@@ -143,9 +191,11 @@ export async function takeTurn(o: TurnOps, heavy: Heavy, command: string, agent:
       }
     }
   } finally {
-    if (shown !== undefined) o.status(undefined)
+    show(o, me.id, undefined)
   }
 }
+
+const stepOut = (o: TurnOps, id: string, now: number) => changeHeavy(o, state => ({ next: steppedOut(state, id, now) })).catch(error => void o.log(`machine-locks heavy: ${String(error)}`))
 
 /** Frees the place of a command that ended, or of a waiter that gave up. */
 export async function leave(o: TurnOps, id: string): Promise<void> {
@@ -156,19 +206,80 @@ export async function leave(o: TurnOps, id: string): Promise<void> {
   }
 }
 
-/**
- * A command gone to the background keeps its place until its own shell ends: the process of this session that writes
- * the task's output. With none, the command is over; where `lsof` is missing, its place is freed after COUNTED_MS.
- */
-export async function followBackground(o: TurnOps, id: string, outputPath: string | undefined): Promise<void> {
-  if (!outputPath) return
-  const pid = await o.pid()
+/** The shell of a background task: the process of this session that writes its output. Null once it ended, undefined where that cannot be told. */
+async function shellOf(o: TurnOps, outputPath: string | undefined): Promise<number | null | undefined> {
+  if (!outputPath) return undefined
   const script = 'command -v lsof >/dev/null || { echo none; exit; }; for p in $(lsof -t -- "$1" 2>/dev/null); do [ "$(ps -o ppid= -p "$p" | tr -d " ")" = "$2" ] && echo "$p"; done; echo end'
-  const found = await o.run(['sh', '-c', script, 'sh', outputPath, String(pid)], 20_000).catch(() => null)
-  if (!found || !found.stdout.includes('end')) return
-  const shell = Number(found.stdout.split('\n')[0])
+  const found = await o.run(['sh', '-c', script, 'sh', outputPath, String(await o.pid())], 20_000).catch(() => null)
+  if (!found || !found.stdout.includes('end')) return undefined
+  return Number(found.stdout.split('\n')[0]) || null
+}
+
+/** A command gone to the background keeps its place until its own shell ends; where that cannot be told, for COUNTED_MS. */
+async function followBackground(o: TurnOps, id: string, outputPath: string | undefined): Promise<void> {
+  const shell = await shellOf(o, outputPath)
   if (shell) await changeHeavy(o, state => ({ next: movedTo(state, id, shell) }))
-  else await leave(o, id)
+  else if (shell === null) await leave(o, id)
+}
+
+type Background = { backgroundTaskId?: string; backgroundOutputPath?: string }
+const backgroundOf = (ran: { result?: unknown } | undefined): Background | null => {
+  const result = ran?.result as Background | null | undefined
+  return typeof result === 'object' && result?.backgroundTaskId !== undefined ? result : null
+}
+
+/** Runs a command whose turn came, and frees its place once it ends. */
+export async function runInPlace<R extends { result?: unknown }>(o: TurnOps, id: string, run: () => Promise<R>): Promise<R> {
+  let background: Background | null = null
+  try {
+    const ran = await run()
+    background = backgroundOf(ran)
+    return ran
+  } finally {
+    await (background ? followBackground(o, id, background.backgroundOutputPath) : leave(o, id)).catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+  }
+}
+
+/** Starts a command that waits behind `gate`, and opens the gate at its turn, after the call has answered if need be. */
+export async function runGated<R extends { result?: unknown }>(o: TurnOps, gate: string, ask: Omit<Ask, 'isAborted'>, run: () => Promise<R>): Promise<R> {
+  const touch = () => o.run(['touch', gate], 5000)
+  let isOver = false
+  let shell: number | null | undefined
+  let touchedAt = await o.now()
+  await touch()
+  const turn = takeTurn(o, {
+    ...ask,
+    isAborted: () => isOver,
+    stillWaiting: async () => {
+      if (shell && !(await aliveOf(o, [shell])).has(shell)) isOver = true
+      const now = await o.now()
+      if (now - touchedAt < SEEN_EVERY_MS) return
+      touchedAt = now
+      await touch()
+    },
+  })
+    .catch((): Turn => ({ kind: 'run' }))
+    .then(async taken => {
+      await o.run(['rm', '-f', gate], 5000).catch(() => null)
+      return taken.kind === 'run' ? taken.id : undefined
+    })
+  let background: Background | null = null
+  try {
+    const ran = await run()
+    background = backgroundOf(ran)
+    return ran
+  } finally {
+    isOver = background === null
+    const follow = async () => {
+      if (background) shell = await shellOf(o, background.backgroundOutputPath)
+      if (shell === null) isOver = true
+      const id = await turn
+      if (id === undefined) return
+      if (isOver) await leave(o, id)
+      else if (shell) await changeHeavy(o, state => ({ next: movedTo(state, id, shell as number) }))
+    }
+    void follow().catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+  }
 }
 
 /** Sets how many wide commands run at once: 0 turns the line off, undefined is the default. */
