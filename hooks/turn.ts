@@ -1,7 +1,7 @@
 import { workOf } from './commands'
 import type { Heavy } from './commands'
 import { capacityOf, fingerprintOf, HEAVY_KEY, heavyStateOf, isFirst, isUsageDue, lineOf, movedTo, processesOf, SEEN_EVERY_MS, steppedOut, tryStart, withUsage, without } from './heavy'
-import type { HeavyState, Waiting } from './heavy'
+import type { Gate, HeavyState, Waiting } from './heavy'
 import type { Budget } from './table'
 
 /** What the heavy commands' line needs of the session that asks. */
@@ -94,8 +94,38 @@ export const gatedOf = (command: string): { gate: string; command: string } | nu
   return found ? { gate: found[1] as string, command: command.slice(found[0].length) } : null
 }
 
-/** Opens the gates no session has touched for a minute: the one that held it is gone, and its command would wait forever. */
-export const openLostGates = (o: Pick<TurnOps, 'run'>) => o.run(['find', '/tmp/', '-maxdepth', '1', '-name', `${GATE_PREFIX.slice('/tmp/'.length)}*`, '-mmin', '+1', '-delete'], 5000).catch(() => null)
+/** The longest a background task may run: its time limit also counts its wait. */
+const LONGEST_MS = 7_200_000
+const gatedCallOf = (id: string) => `run the same command again with run_in_background true, timeout ${LONGEST_MS} (the wait counts against it) and this in front of it: ${gateLoopOf(id)}`
+
+/** The gates this session waits for a turn to open. A reload of the mod empties it, and `resumeGates` fills it again. */
+const held = new Set<string>()
+/** The gates whose call was sent back once for its time limit: where the longest is not to be had, it runs as it is. */
+const sentBack = new Set<string>()
+
+/** Why a command may not wait behind the loop it starts with, or null. */
+export async function gateProblemOf(o: TurnOps, gate: string, call: { run_in_background?: unknown; timeout?: unknown }): Promise<string | null> {
+  const pid = await o.pid()
+  if (held.has(gate) || !gate.startsWith(`${GATE_PREFIX}${pid}-`))
+    return `machine-locks: not started, this waiting loop belongs to another command. To go on working while this one waits its turn, ${gatedCallOf(`${pid}-${await o.now()}-${++asked}`)}`
+  if ((call.run_in_background === true && Number(call.timeout) >= LONGEST_MS) || sentBack.has(gate)) return null
+  sentBack.add(gate)
+  return `machine-locks: not started, its time limit could end it before its turn: ${gatedCallOf(gate.slice(GATE_PREFIX.length))}`
+}
+
+const gatesOf = async (o: TurnOps, start = '') => (await o.run(['sh', '-c', `ls -d ${GATE_PREFIX}${start}* 2>/dev/null; true`], 5000)).stdout.split('\n').filter(f => f.startsWith(GATE_PREFIX))
+
+/**
+ * Opens a gate whose Claude process is gone, since its command would wait forever. One at a time: nobody counts these
+ * commands. The process says it, not the age of the file, which a Mac that slept makes old for every session at once.
+ */
+export async function openLostGate(o: TurnOps): Promise<void> {
+  const pidOf = (gate: string) => Number.parseInt(gate.slice(GATE_PREFIX.length), 10)
+  const gates = (await gatesOf(o)).filter(g => pidOf(g) > 0)
+  const alive = await aliveOf(o, [...new Set(gates.map(pidOf))])
+  const lost = gates.find(g => !alive.has(pidOf(g)))
+  if (lost) await o.run(['rm', '-f', lost], 5000)
+}
 
 export type Ask = {
   heavy: Heavy
@@ -104,8 +134,8 @@ export type Ask = {
   isAborted: () => boolean
   /** A background call is answered at once when there is no room, so that its agent goes on working. */
   isBackground?: boolean
-  /** Set for a command that already waits behind its gate: it waits as long as it takes, and this runs as it does. */
-  stillWaiting?: () => Promise<void>
+  /** Set for a command that already waits behind its gate: it waits as long as it takes. */
+  gate?: Gate
 }
 
 const textOf = (heavy: Heavy, ahead: number) => `${heavy.name} waits for room on this machine${ahead > 0 ? `, ${ahead} ahead` : ''}`
@@ -122,7 +152,7 @@ function show(o: TurnOps, id: string, text: string | undefined): void {
 }
 
 /** Waits until the machine has room for a heavy command; `isAborted` turns true when the person interrupts. */
-export async function takeTurn(o: TurnOps, { heavy, command, agent, isAborted, isBackground, stillWaiting }: Ask): Promise<Turn> {
+export async function takeTurn(o: TurnOps, { heavy, command, agent, isAborted, isBackground, gate }: Ask): Promise<Turn> {
   if (capacityOf(heavyStateOf(await o.get(HEAVY_KEY))) === 0) return { kind: 'run' }
   const start = await o.now()
   const session = await o.id()
@@ -137,12 +167,21 @@ export async function takeTurn(o: TurnOps, { heavy, command, agent, isAborted, i
     weight: heavy.weight,
     since: start,
     seenAt: start,
+    ...(gate ? { gate } : {}),
   }
+  return waitInLine(o, me, isAborted, isBackground)
+}
+
+async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isBackground = false): Promise<Turn> {
+  const start = await o.now()
+  const heavy: Heavy = { name: me.command, weight: me.weight }
+  const { pid, gate } = me
   let workedAt = start
   let writtenAt = 0
   try {
     for (;;) {
-      if (isAborted()) {
+      const isStopped = gate?.shell !== undefined && !(await aliveOf(o, [gate.shell])).has(gate.shell)
+      if (isAborted() || isStopped) {
         await leave(o, me.id)
         return { kind: 'aborted' }
       }
@@ -171,15 +210,14 @@ export async function takeTurn(o: TurnOps, { heavy, command, agent, isAborted, i
         workedAt = now
         if (isBackground) {
           await stepOut(o, me.id, now)
-          return { kind: 'handback', text: `machine-locks: not started, there is no room on this machine for "${heavy.name}" yet. To go on working while it waits its turn, run the same command again in the background with this in front of it: ${gateLoopOf(me.id)}` }
+          return { kind: 'handback', text: `machine-locks: not started, there is no room on this machine for "${heavy.name}" yet. To go on working while it waits its turn, ${gatedCallOf(me.id)}` }
         }
         show(o, me.id, textOf(heavy, Math.max(0, ahead)))
-        await stillWaiting?.()
       } catch (error) {
         o.log(`machine-locks heavy: ${String(error)}`)
         if (now - workedAt > BROKEN_MS) return { kind: 'run' }
       }
-      if (now - start > HANDBACK_MS && !stillWaiting) {
+      if (now - start > HANDBACK_MS && !gate) {
         await stepOut(o, me.id, now)
         return { kind: 'handback', text: `machine-locks: this command has not run yet. The machine has been too busy for "${heavy.name}" for ${Math.round((now - start) / 60_000)} minutes. Run the same command again to go on waiting: it keeps its place in line. Do not split it or run it another way.` }
       }
@@ -240,29 +278,21 @@ export async function runInPlace<R extends { result?: unknown }>(o: TurnOps, id:
   }
 }
 
-/** Starts a command that waits behind `gate`, and opens the gate at its turn, after the call has answered if need be. */
-export async function runGated<R extends { result?: unknown }>(o: TurnOps, gate: string, ask: Omit<Ask, 'isAborted'>, run: () => Promise<R>): Promise<R> {
-  const touch = () => o.run(['touch', gate], 5000)
+/** Opens a gate once `turn` came; answers the id of the place its command then holds. */
+async function openAt(o: TurnOps, file: string, turn: Promise<Turn>): Promise<string | undefined> {
+  const taken = await turn.catch((): Turn => ({ kind: 'run' }))
+  await o.run(['rm', '-f', file], 5000).catch(() => null)
+  held.delete(file)
+  return taken.kind === 'run' ? taken.id : undefined
+}
+
+/** Starts a command that waits behind its gate, and opens the gate at its turn, after the call has answered if need be. */
+export async function runGated<R extends { result?: unknown }>(o: TurnOps, file: string, ask: Omit<Ask, 'isAborted' | 'gate'>, run: () => Promise<R>): Promise<R> {
+  const gate: Gate = { file }
   let isOver = false
-  let shell: number | null | undefined
-  let touchedAt = await o.now()
-  await touch()
-  const turn = takeTurn(o, {
-    ...ask,
-    isAborted: () => isOver,
-    stillWaiting: async () => {
-      if (shell && !(await aliveOf(o, [shell])).has(shell)) isOver = true
-      const now = await o.now()
-      if (now - touchedAt < SEEN_EVERY_MS) return
-      touchedAt = now
-      await touch()
-    },
-  })
-    .catch((): Turn => ({ kind: 'run' }))
-    .then(async taken => {
-      await o.run(['rm', '-f', gate], 5000).catch(() => null)
-      return taken.kind === 'run' ? taken.id : undefined
-    })
+  held.add(file)
+  await o.run(['touch', file], 5000).catch(() => null)
+  const turn = openAt(o, file, takeTurn(o, { ...ask, gate, isAborted: () => isOver }))
   let background: Background | null = null
   try {
     const ran = await run()
@@ -271,14 +301,36 @@ export async function runGated<R extends { result?: unknown }>(o: TurnOps, gate:
   } finally {
     isOver = background === null
     const follow = async () => {
-      if (background) shell = await shellOf(o, background.backgroundOutputPath)
+      const shell = background ? await shellOf(o, background.backgroundOutputPath) : null
       if (shell === null) isOver = true
+      else if (shell !== undefined) gate.shell = shell
       const id = await turn
       if (id === undefined) return
       if (isOver) await leave(o, id)
-      else if (shell) await changeHeavy(o, state => ({ next: movedTo(state, id, shell as number) }))
+      else if (shell) await changeHeavy(o, state => ({ next: movedTo(state, id, shell) }))
     }
     void follow().catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+  }
+}
+
+/**
+ * Takes up the gates of this process that nobody waits for any more: a reload of the mod ends the waits it had under
+ * way. One still in line goes on waiting; one that lost its place in line opens.
+ */
+export async function resumeGates(o: TurnOps): Promise<void> {
+  const pid = await o.pid()
+  const files = (await gatesOf(o, `${pid}-`)).filter(f => !held.has(f))
+  if (files.length === 0) return
+  const { waiting } = heavyStateOf(await o.get(HEAVY_KEY))
+  for (const file of files) {
+    if (held.has(file)) continue
+    held.add(file)
+    const me = waiting.find(w => w.gate?.file === file)
+    const gate = { ...me?.gate, file }
+    const turn = me ? waitInLine(o, { ...me, gate }, () => false) : Promise.resolve<Turn>({ kind: 'run' })
+    void openAt(o, file, turn)
+      .then(id => (id !== undefined && gate.shell ? changeHeavy(o, state => ({ next: movedTo(state, id, gate.shell as number) })) : null))
+      .catch(error => o.log(`machine-locks heavy: ${String(error)}`))
   }
 }
 

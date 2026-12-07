@@ -100,6 +100,9 @@ test('a command at work keeps its place, through short-lived processes or a buil
   expect(freedAt(second => `10 1 0:00.10 zsh\n${1000 + second} 10 0:04.00 clang a.c`)).toBeNull()
   expect(freedAt(() => '10 1 0:00.10 zsh\n11 10 0:01.00 /usr/bin/xcodebuild build')).toBeNull()
   expect(freedAt(() => '10 1 0:00.10 zsh\n11 10 0:01.00 /jdk/bin/java -cp gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain assemble')).toBeNull()
+  expect(freedAt(() => '10 1 0:00.10 zsh\n11 10 0:01.00 /Applications/Android Studio.app/jbr/bin/java -jar gradle-wrapper.jar assemble')).toBeNull()
+  // Each compiler ends before it has used a measurable time; a loop waits for its server before the suite.
+  expect(freedAt(second => `10 1 0:00.10 zsh\n${1000 + second} 10 0:00.00 cc a.c`)).toBeNull()
 })
 
 test('process times are read in every form ps writes them', () => {
@@ -107,9 +110,9 @@ test('process times are read in every form ps writes them', () => {
 })
 
 /** Several sessions of one machine on one store: each Bash call is made by the session `as` named, its command ending when the test says. */
-function machine(on: On) {
+function machine(on: On, atStart?: HeavyState) {
   const clock = mock.clock(on, { now: 1_000_000 })
-  let heavy: unknown
+  let heavy: unknown = atStart
   const outage = { isOn: false }
   on('store.get', { key: 'heavy' }, (_$, e, next) => {
     if (outage.isOn) throw new Error('store unavailable')
@@ -120,7 +123,7 @@ function machine(on: On) {
     if ((answer as { value?: { isSet?: boolean } }).value?.isSet) heavy = e.value
     return answer
   })
-  mock.store(on)
+  mock.store(on, atStart ? { heavy: atStart } : {})
   let pid = 1
   const dead = new Set<number>()
   const background = { shell: 900 }
@@ -143,6 +146,7 @@ function machine(on: On) {
     if (program === 'rm') gates.delete(e.argv[2] ?? '')
     if (program === 'sysctl') return done('{ 3.00 3.00 3.00 }\n18\n51539607552\n')
     if (program === 'memory_pressure') return done('System-wide memory free percentage: 70%')
+    if (script.startsWith('ls -d')) return done([...gates].filter(g => g.startsWith(script.slice(6, script.indexOf('*')))).join('\n'))
     if (script.includes('kill -0')) return done([...e.argv.slice(4).filter(p => !dead.has(Number(p))), 'end'].join('\n'))
     if (script.includes('lsof')) return done(`${background.shell}\nend`)
     if (script.includes('pre-push')) return done('', hasPushHook ? 0 : 1)
@@ -163,12 +167,18 @@ function machine(on: On) {
     gates,
     poll,
     background,
+    /** Loads the mod in session `session`. */
+    start: async ($: Engine, session: number) => {
+      pid = session
+      await $.session.start({ cwd: '/w', surface: null, isInteractive: false })
+      await clock.advance(0)
+    },
     pushHook: () => void (hasPushHook = true),
     end: (name: string, result: unknown = { stdout: '' }) => ends.get(name)?.(result),
     /** Starts `command` in session `session`, and steps far enough for its first try. */
-    bash: async ($: Engine, session: number, command: string, isBackground = false) => {
+    bash: async ($: Engine, session: number, command: string, isBackground = false, timeout = 7_200_000) => {
       pid = session
-      const call = $.tool.run({ tool: 'Bash', command, description: `s${session}`, ...(isBackground ? { run_in_background: true } : {}) } as never) as Promise<{ deny?: string }>
+      const call = $.tool.run({ tool: 'Bash', command, description: `s${session}`, ...(isBackground ? { run_in_background: true, timeout } : {}) } as never) as Promise<{ deny?: string }>
       await clock.advance(0)
       return { call }
     },
@@ -243,6 +253,72 @@ test('a background call with no room is answered at once, then waits behind its 
   m.dead.add(900)
   await m.clock.advance(4000)
   expect(m.started).toEqual(['s1', 's2', 's3', 's4'])
+})
+
+test('a command is not left behind its gate with a time limit that could end it before its turn', async ($, on) => {
+  const m = machine(on)
+  for (const s of [1, 2]) await m.bash($, s, 'pnpm test')
+  const refused = (await (await m.bash($, 3, 'pnpm build', true)).call).deny ?? ''
+  expect(refused).toContain('timeout 7200000')
+  const command = `${/while \[.*done;/.exec(refused)?.[0]} pnpm build`
+  const short = (await (await m.bash($, 3, command, true, 600_000)).call).deny ?? ''
+  expect(short).toContain('timeout 7200000')
+  expect(m.started).toEqual(['s1', 's2'])
+  // Where Claude may not ask for that long, the second try runs as it is.
+  await m.bash($, 3, command, true, 600_000)
+  expect(m.started).toEqual(['s1', 's2', 's3'])
+  // A loop serves one command.
+  const reused = (await (await m.bash($, 3, command.replace('build', 'test'), true)).call).deny ?? ''
+  expect(reused).toContain('belongs to another command')
+  expect(m.started).toEqual(['s1', 's2', 's3'])
+})
+
+test('after the machine slept, the commands behind their gates still start one by one', async ($, on) => {
+  const m = machine(on)
+  for (const s of [1, 2]) await m.bash($, s, 'pnpm test')
+  for (const s of [3, 4, 5]) {
+    const refused = (await (await m.bash($, s, 'pnpm build', true)).call).deny ?? ''
+    await m.bash($, s, `${/while \[.*done;/.exec(refused)?.[0]} pnpm build`, true)
+  }
+  await m.start($, 6)
+  // The polls under way last five minutes: no session said it still waits in between.
+  m.poll.pace = 150
+  await m.clock.advance(4000)
+  m.poll.pace = 1
+  await m.clock.advance(5 * 60_000)
+  expect(m.gates.size).toBe(3)
+  m.end('s1')
+  await m.clock.advance(6000)
+  expect(m.gates.size).toBe(2)
+})
+
+test('the gates of sessions that are gone open one at a time, those of live sessions stay', async ($, on) => {
+  const m = machine(on)
+  const [live, ...lost] = [5, 6, 7].map(p => `/tmp/claude-machine-locks-room-${p}-1-1`) as [string, string, string]
+  for (const gate of [live, ...lost]) m.gates.add(gate)
+  m.dead.add(6).add(7)
+  await m.start($, 1)
+  const left = []
+  for (let pass = 0; pass < 3; pass++) {
+    await m.clock.advance(30_000)
+    left.push(m.gates.size)
+  }
+  expect(left).toEqual([2, 1, 1])
+  expect([...m.gates]).toEqual([live])
+})
+
+test('a reload of the mod takes up the gates it left: one in line waits on, one with no place opens', async ($, on) => {
+  const [lost, kept] = [1, 2].map(n => `/tmp/claude-machine-locks-room-3-1-${n}`) as [string, string]
+  const { state } = round(empty, [asks(1, 'wide', 1_000_000), asks(2, 'wide', 1_000_000)], 1_000_000)
+  const m = machine(on, { ...state, waiting: [{ ...asks(3, 'wide', 1_000_000), gate: { file: kept, shell: 900 } }] })
+  m.gates.add(lost).add(kept)
+  await m.start($, 3)
+  await m.clock.advance(4000)
+  expect([...m.gates]).toEqual([kept])
+  m.dead.add(1)
+  await m.clock.advance(6000)
+  expect(m.gates.size).toBe(0)
+  expect(m.heavy().running.map(r => r.pid)).toEqual([2, 900])
 })
 
 test('a task stopped behind its gate leaves the line', async ($, on) => {

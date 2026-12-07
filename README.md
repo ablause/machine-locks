@@ -143,12 +143,13 @@ room, then runs it. Claude sees a command that takes longer to answer; the statu
 - Commands start in the order they asked. With no heavy command running, the first in line waits at most a minute
   for a machine kept busy by something else, so the line always moves.
 - A command keeps its place until it ends, in the background too. A background command that leaves a dev server or
-  a watcher open gives its place back once its processes have used next to no CPU for about a minute. A session
+  a watcher open gives its place back once its processes have used next to no CPU, and no new one has started, for about a minute. A session
   that dies loses its place, running or waiting, and after 15 minutes a command no longer takes a place, so one
   that hangs does not block the others.
 - A command run in the background never holds its agent. With no room, Bash answers at once with a short waiting
   loop to put in front of the command; Claude runs it again as a background task, which starts its work at its
-  turn, and goes on working.
+  turn, and goes on working. The wait counts against the time limit of that task, so it is given the longest there
+  is, two hours for both.
 - A foreground command that has waited 15 minutes is handed back to Claude, which runs it again and keeps its
   place.
 

@@ -138,7 +138,7 @@ export function simpleCommandsOf(src: string, depth = 0): string[][] {
   return out
 }
 
-const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time'])
+const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{'])
 const WRAPPERS = new Set(['command', 'exec', 'builtin', 'nohup', 'caffeinate', 'nice', 'ionice', 'taskpolicy', 'env', 'sudo', 'stdbuf', 'xvfb-run', 'timeout', 'gtimeout', 'unbuffer', 'arch', 'xargs', 'npx', 'bunx', 'pnpx', 'cross-env'])
 /** The wrapper options that take a value of their own, by wrapper. */
 const WRAPPER_VALUES: Record<string, readonly string[]> = { env: ['-u'], sudo: ['-u'], taskpolicy: ['-c'], timeout: ['-k', '-s', '--signal'], gtimeout: ['-k', '-s', '--signal'], xargs: ['-I'], npx: ['-p', '--package'], bunx: ['-p', '--package'] }
@@ -155,7 +155,10 @@ function unwrap(words: readonly string[]): string[] {
     if (head === undefined) return []
     const name = baseOf(head)
     if (name === 'command' && /^-[vV]$/.test(rest[1] ?? '')) return []
-    if (KEYWORDS.has(head) || ASSIGNMENT.test(head)) rest = rest.slice(head === 'time' && rest[1] === '-p' ? 2 : 1)
+    if (name === 'time') {
+      rest = rest.slice(1)
+      while (rest[0]?.startsWith('-')) rest = rest.slice(1)
+    } else if (KEYWORDS.has(head) || ASSIGNMENT.test(head)) rest = rest.slice(1)
     else if (WRAPPERS.has(name)) {
       rest = rest.slice(1)
       while (rest[0] !== undefined && (/^-/.test(rest[0]) || /^\d+(?:\.\d+)?[smhd]?$/.test(rest[0]) || ASSIGNMENT.test(rest[0]))) rest = rest.slice(WRAPPER_VALUES[name]?.includes(rest[0]) ? 2 : 1)
@@ -184,13 +187,16 @@ function isFewFiles(args: readonly string[]): boolean {
 
 const NARROW_NAMES = new Set(['typecheck', 'typechecks', 'types', 'type', 'tsc', 'typescript'])
 const WIDE_NAMES = new Set(['test', 'tests', 'unit', 'e2e', 'integration', 'spec', 'coverage', 'build', 'builds', 'compile', 'bundle', 'check', 'checks', 'verify', 'validate', 'ci'])
-const LIGHT_NAMES = new Set(['watch', 'dev', 'start', 'serve', 'server', 'preview', 'ui', 'open', 'clean', 'format', 'fmt', 'prettier', 'install', 'seed', 'migrate', 'generate', 'report', 'lint'])
+const LIGHT_NAMES = new Set(['watch', 'dev', 'start', 'serve', 'server', 'preview', 'ui', 'open', 'clean', 'format', 'fmt', 'prettier', 'install', 'seed', 'migrate', 'generate', 'report'])
+const LINT_WORDS = new Set(['check', 'checks', 'verify', 'validate', 'ci'])
 
 const partsOf = (name: string) => name.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase().split(/[^a-z0-9]+/)
 
 /** What a package script or a make target does, judged by its name: `test:unit`, `type-check`, `build`. */
 function weightOfName(name: string): Weight | null {
-  const parts = partsOf(name)
+  const named = partsOf(name)
+  // `lint:check` and `lint:ci` only lint; `lint-and-test` does more.
+  const parts = named.includes('lint') ? named.filter(p => !LINT_WORDS.has(p)) : named
   if (parts.some(p => LIGHT_NAMES.has(p))) return null
   if (parts.some(p => NARROW_NAMES.has(p))) return 'narrow'
   return parts.some(p => WIDE_NAMES.has(p)) ? 'wide' : null
@@ -209,7 +215,7 @@ const gradle: Rule = args => wideIf(named(args).some(a => /(?:build|assemble|bun
 const maven: Rule = args => wideIf(hasAny(args, ['compile', 'test', 'package', 'verify', 'install', 'deploy']))
 
 /** `build` in `docker compose -f a.yml build api`. */
-const dockerCommandOf = (args: readonly string[]) => args.filter((a, i) => !a.startsWith('-') && !/^(?:-f|--file|-p|--project-name|--profile|--env-file|--builder)$/.test(args[i - 1] ?? ''))[1] ?? ''
+const dockerCommandOf = (args: readonly string[]) => args.filter((a, i) => !a.startsWith('-') && !/^(?:-f|--file|-p|--project-name|--profile|--env-file|--builder|--progress|--parallel|--ansi)$/.test(args[i - 1] ?? ''))[1] ?? ''
 
 const isHeavyMake = (targets: readonly string[]) => targets.length === 0 || targets.some(t => t === 'all' || weightOfName(t) !== null)
 
@@ -344,7 +350,11 @@ function heavyOf(words: readonly string[]): Heavy | null {
   if (/^python[\d.]*$/.test(name)) return args[0] === '-m' ? heavyOf(args.slice(1)) : null
   const rule = Object.hasOwn(RULES, name) ? RULES[name] : undefined
   if (rule) return heavyOfTool(startsWith(args, ['build', 'test', 'run', 'check']) ? `${name} ${named(args)[0]}` : name, args, rule)
-  if (isShell(head)) return args.includes('-n') ? null : heavyOfScript(named(args)[0] ?? '')
+  if (isShell(head)) {
+    const script = args.findIndex(a => !a.startsWith('-'))
+    // `bash -n` only reads the script.
+    return script < 0 || args.slice(0, script).includes('-n') ? null : heavyOfScript(args[script] as string)
+  }
   return heavyOfScript(head)
 }
 

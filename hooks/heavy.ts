@@ -13,7 +13,9 @@ export type Running = { id: string; pid: number; session: string; name: string; 
 /** The CPU seconds each process of a background command had used at `at`, and since when the command has used next to none. */
 export type Usage = { at: number; quietSince: number; seconds: Record<string, number> }
 /** A command in line. Its hook refreshes `seenAt`; `key` is the same for the same command of the same loop. */
-export type Waiting = Running & { key: string; seenAt: number }
+export type Waiting = Running & { key: string; seenAt: number; gate?: Gate }
+/** The file a background task waits on, and the task's shell once known. */
+export type Gate = { file: string; shell?: number }
 export type HeavyState = { capacity?: number; running: Running[]; waiting: Waiting[] }
 
 /** The wide commands that run at once, each counted as that share of the machine. */
@@ -87,12 +89,14 @@ function hasRoom(running: readonly Running[], capacity: number, weight: Weight, 
  * holds the processes that still run; a command whose process ended loses its place here, running or in line.
  */
 export function tryStart(state: HeavyState, me: Waiting, alive: ReadonlySet<number>, budget: Budget | null, now: number): { next: HeavyState; isStarted: boolean; ahead: number } {
+  // Waited for twice, across a reload of the mod: it has its place.
+  if (state.running.some(r => r.id === me.id)) return { next: state, isStarted: true, ahead: 0 }
   const swept = joined({ ...state, running: state.running.filter(r => alive.has(r.pid)), waiting: state.waiting.filter(w => alive.has(w.pid)) }, me, now)
   const line = lineOf(swept, now)
   const ahead = line.findIndex(w => w.id === me.id)
   const own = line[ahead] as Waiting
   if (ahead > 0 || !hasRoom(swept.running, capacityOf(state), me.weight, budget, now - own.since, now)) return { next: swept, isStarted: false, ahead }
-  const { key: _key, seenAt: _seenAt, ...entry } = own
+  const { key: _key, seenAt: _seenAt, gate: _gate, ...entry } = own
   return { next: { ...swept, running: [...swept.running, { ...entry, since: now }], waiting: swept.waiting.filter(w => w.id !== me.id) }, isStarted: true, ahead: 0 }
 }
 
@@ -108,6 +112,9 @@ export type Process = { pid: number; parent: number; seconds: number; program: s
 /** Programs that wait while a process elsewhere builds for them: quiet, they are still at work. They exit with their build. */
 const RELAYS = new Set(['xcodebuild', 'docker', 'podman', 'nerdctl', 'bazel', 'mvnd'])
 
+/** Java's own path may hold a space, so the whole line is read. */
+const GRADLE_CLIENT = /(?:^|\/)java\s.*(?:GradleWrapperMain|gradle-wrapper\.jar|launcher\.GradleMain)/
+
 /** `ps -axo pid=,ppid=,time=,command=`, its times as `[[days-]hours:]minutes:seconds`. */
 export const processesOf = (ps: string): Process[] =>
   ps.split('\n').flatMap(line => {
@@ -116,7 +123,7 @@ export const processesOf = (ps: string): Process[] =>
     const [, pid, parent, days = '0', time = '', head = '', args = ''] = row
     const program = head.slice(head.lastIndexOf('/') + 1)
     const seconds = time.split(':').reduce((total, part) => total * 60 + Number(part), 0) + Number(days) * 86_400
-    return [{ pid: Number(pid), parent: Number(parent), seconds, program, isRelay: RELAYS.has(program) || (program === 'java' && /gradle-wrapper|GradleWrapperMain|gradle-launcher|org\.gradle\.launcher\.GradleMain/.test(args)) }]
+    return [{ pid: Number(pid), parent: Number(parent), seconds, program, isRelay: RELAYS.has(program) || GRADLE_CLIENT.test(`${head}${args}`) }]
   })
 
 function treeOf(root: number, processes: readonly Process[]): Process[] {
@@ -141,8 +148,10 @@ export function withUsage(state: HeavyState, processes: readonly Process[], now:
     const tree = treeOf(r.pid, processes)
     const before = r.usage
     const used = tree.reduce((total, p) => total + p.seconds - (before?.seconds[p.pid] ?? 0), 0)
+    // A process that was not there at the last look is work too: short-lived compilers, or a loop that waits before its suite.
+    const isSettled = before !== undefined && tree.every(p => p.pid in before.seconds)
     // After a gap nobody looked in, short-lived processes went unseen: the count starts again.
-    const isQuiet = before !== undefined && now - before.at < QUIET_MS && tree.length > 0 && !tree.some(p => p.isRelay) && used < (QUIET_CORES * (now - before.at)) / 1000
+    const isQuiet = isSettled && now - before.at < QUIET_MS && tree.length > 0 && !tree.some(p => p.isRelay) && used < (QUIET_CORES * (now - before.at)) / 1000
     const quietSince = isQuiet ? before.quietSince : now
     if (now - quietSince >= QUIET_MS) return []
     return [{ ...r, usage: { at: now, quietSince, seconds: Object.fromEntries(tree.map(p => [p.pid, p.seconds])) } }]
