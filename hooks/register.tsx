@@ -4,7 +4,7 @@ import type { MachineLocks, MachineLocksGuard as Guard, MachineLocksHold as Hold
 import { acquireIn, admitIn, budgetOf, builtInLockOf, resourceNameOf, withBuiltIns, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
 import type { AgentRow, Budget } from './table'
 import { HEAVY_RESOURCE } from './heavy'
-import { followBackground, heavyLockOf, heavyWorkOf, leave, setHeavyCapacity, takeTurn } from './turn'
+import { gatedOf, gateProblemOf, heavyLockOf, heavyWorkOf, openLostGate, resumeGates, runGated, runInPlace, setHeavyCapacity, takeTurn } from './turn'
 import type { TurnOps } from './turn'
 import { bandModelOf } from './band'
 import { stackBands } from './bands'
@@ -297,10 +297,13 @@ async function refreshBand($: EngineInterface, o: Ops): Promise<void> {
   await update($, bandView, () => ({ session, at: now, locks, room: budget ? roomOf(locks, budget, now) : null, totalMb: budget?.totalMb ?? null }))
 }
 
-async function sweep(o: Ops): Promise<void> {
+async function sweep(o: Ops, turns: TurnOps): Promise<void> {
   const now = await o.now()
   await alertLongHolds(o, now)
-  if (await isDue(o, ADMIT_KEY, ADMIT_MS, now)) await admit(o)
+  if (await isDue(o, ADMIT_KEY, ADMIT_MS, now)) {
+    await openLostGate(turns).catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+    await admit(o)
+  }
   if (await isDue(o, SWEEP_KEY, SWEEP_MS, now)) await freeDead(o)
 }
 
@@ -513,8 +516,12 @@ export const register: Register = on => {
         required: ['action'],
       },
     })
+    const turns = turnOpsOf($)
+    const resume = () => void resumeGates(turns).catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+    resume()
     $.clock.every(ADMIT_MS, () => {
-      void sweep(o)
+      resume()
+      void sweep(o, turns)
         .then(() => refreshBand($, o))
         .catch(error => o.log(`machine-locks sweep: ${String(error)}`))
     })
@@ -547,22 +554,19 @@ export const register: Register = on => {
     const command = (e as unknown as { command?: unknown }).command
     if (typeof command !== 'string') return next(e)
     const o = turnOpsOf($)
-    const heavy = await heavyWorkOf(o, command)
+    const gated = gatedOf(command)
+    const heavy = await heavyWorkOf(o, gated?.command ?? command)
     if (!heavy) return next(e)
-    const turn = await takeTurn(o, heavy, command, e.agentId, () => next.signal.aborted)
+    const ask = { heavy, command: gated?.command ?? command, agent: e.agentId }
+    const call = e as unknown as { run_in_background?: unknown; timeout?: unknown }
+    if (gated) {
+      const problem = await gateProblemOf(o, gated.gate, call)
+      return problem ? { deny: problem } : runGated(o, gated.gate, ask, () => next(e))
+    }
+    const turn = await takeTurn(o, { ...ask, isAborted: () => next.signal.aborted, isBackground: call.run_in_background === true })
     if (turn.kind === 'handback') return { deny: turn.text }
     if (turn.kind === 'aborted') return { deny: `machine-locks: interrupted while "${heavy.name}" waited for room; it did not run` }
-    if (turn.id === undefined) return next(e)
-    const { id } = turn
-    let background: { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
-    try {
-      const ran = await next(e)
-      background = ran.result as typeof background
-      return ran
-    } finally {
-      const isBackground = typeof background === 'object' && background?.backgroundTaskId !== undefined
-      await (isBackground ? followBackground(o, id, background?.backgroundOutputPath) : leave(o, id)).catch(error => o.log(`machine-locks heavy: ${String(error)}`))
-    }
+    return turn.id === undefined ? next(e) : runInPlace(o, turn.id, () => next(e))
   }).catch(($, e, next) => next(e))
 
   // A session that ends for good frees its slots. A background session paused by its supervisor ends with
