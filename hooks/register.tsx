@@ -3,6 +3,9 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { MachineLocks, MachineLocksGuard as Guard, MachineLocksHold as Hold, MachineLocksHolder as Holder, MachineLocksRelease as Release, MachineLocksTable as Locks } from '../types'
 import { acquireIn, admitIn, budgetOf, builtInLockOf, resourceNameOf, withBuiltIns, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
 import type { AgentRow, Budget } from './table'
+import { HEAVY_RESOURCE } from './heavy'
+import { followBackground, heavyLockOf, heavyWorkOf, leave, setHeavyCapacity, takeTurn } from './turn'
+import type { TurnOps } from './turn'
 import { bandModelOf } from './band'
 import { stackBands } from './bands'
 import type { BandModel, BandView, Slot } from './band'
@@ -49,6 +52,18 @@ const opsOf = ($: EngineInterface): Ops => ({
   log: text => $.ui.log(text, { to: 'debug' }),
 })
 
+const turnOpsOf = ($: EngineInterface): TurnOps => {
+  const o = opsOf($)
+  return {
+    ...o,
+    getVersioned: key => $.store.get(key, { isVersioned: true }),
+    setIfVersion: async (key, value, version) => (await $.store.set(key, value, { ifVersion: version })).isSet,
+    pid: async () => Number((await $.process.hookEnv()).CLAUDE_PID),
+    budget: () => machineBudget(o),
+    status: text => $.ui.status(text),
+  }
+}
+
 const TOOL = 'locks'
 const TOOL_ID = 'mcp__machine-locks__locks'
 const SWEEP_MS = 3 * 60_000
@@ -62,7 +77,8 @@ const HISTORY_KEY = 'history'
 const DESCRIPTION = `Exclusive resources shared by every Claude session on this machine (a simulator or device, a local database, fixed ports, build capacity), so two sessions never use one at once.
 Ready without a define: "ios-simulator" and "android-emulator" (one session at a time, Bash refuses their boot commands without a slot) and "port:<number>" for any fixed port, such as "port:8081" for Metro (one session at a time). Acquire one before booting or driving the device, or before starting a server on that port, and release it when done.
 Actions: "list" (every resource with its capacity, holders and queue); "history" (per resource, how often a slot was queued for and how long slots waited and were held: what to size a capacity or memoryGb on); "define" (resource, capacity; add memoryGb and/or cores, what one slot uses, and the resource draws on the machine's memory and cores, shared with every other resource defined so, capacity becoming its own max; add guard to have Bash refuse the commands that need a slot of it, or that act on every session's instance at once); "acquire" (resource, label: answers granted, or queued with how many are ahead; when queued, do not touch the resource and end your turn on "Waiting on <resource> for <label>": a GRANTED <resource> message wakes you once a slot frees); "release" (resource, label: frees your slot as soon as you are done, and the next session in line is told); "remove" (resource, refused while another session holds or waits on it).
-"label" says what the slot is for, such as a task id; a second slot of the same resource takes another label (T2#2). Every slot of this session is freed when it exits.`
+"label" says what the slot is for, such as a task id; a second slot of the same resource takes another label (T2#2). Every slot of this session is freed when it exits.
+Test suites, typechecks, builds and a git push that runs them need no acquire: Bash holds each one back until the machine has room, then runs it. Only when the user asks, change that for the whole machine with "define" on "heavy-commands": capacity is how many suites or builds run at once (2 by default), 0 turns it off, and "remove" goes back to the default.`
 
 async function loadLocks(o: Ops): Promise<Locks> {
   return ((await o.get(LOCKS_KEY)) as Locks | undefined) ?? {}
@@ -237,13 +253,13 @@ async function machineBudget(o: Ops): Promise<Budget | null> {
   return linuxBudgetOf(loadavg.stdout, nproc.stdout, meminfo.stdout)
 }
 
-/** A holder whose session is gone never releases: when someone waits on its lock, its slot goes to the next in line. */
+/** A holder whose session is gone never releases: its slot is freed here, and goes to the next in line. */
 async function freeDead(o: Ops): Promise<void> {
   const all = await loadLocks(o)
-  if (!Object.values(all).some(l => l.queue.length > 0)) return
+  if (!Object.values(all).some(l => l.holders.length > 0)) return
   const rows = await agentRows(o)
   if (!rows) return
-  for (const { resource, holder } of deadHoldersOf(all, liveSessionsOf(rows))) {
+  for (const { resource, holder } of deadHoldersOf(all, rows)) {
     o.log(`machine-locks: ${nameOf(holder)} is gone, its ${resource} slot is released`)
     await release(o, resource, { session: holder.session, label: holder.label ?? '' })
   }
@@ -346,12 +362,23 @@ async function releaseFor(o: Ops, resource: string, input: Input): Promise<strin
   return `${resource} released${handed.length ? `, granted to ${handed.join(', ')}` : ''}`
 }
 
-async function respond(o: Ops, input: Input): Promise<string> {
+/** The heavy commands' line is taken by Bash itself: the tool only sizes it. */
+async function respondHeavy(t: TurnOps, input: Input): Promise<string> {
+  if (input.action !== 'define' && input.action !== 'remove') return `${HEAVY_RESOURCE} needs no ${input.action}: Bash holds a heavy command back until the machine has room, then runs it`
+  if (input.action === 'define' && !Number.isFinite(input.capacity)) return 'capacity is required: how many suites or builds run at once, 0 to turn it off'
+  const capacity = input.action === 'define' ? Math.max(0, Math.floor(input.capacity as number)) : undefined
+  if (!(await setHeavyCapacity(t, capacity))) return `${HEAVY_RESOURCE} not changed: other sessions kept writing to it, ask again`
+  if (capacity === undefined) return `${HEAVY_RESOURCE} back to its default`
+  return capacity === 0 ? `${HEAVY_RESOURCE} off: heavy commands no longer wait, in every session of this machine` : `${HEAVY_RESOURCE} defined, ${capacity} suites or builds at once`
+}
+
+async function respond(o: Ops, t: TurnOps, input: Input): Promise<string> {
   const { action = '', label = '' } = input
   const resource = resourceNameOf(input.resource ?? '')
-  if (action === 'list') return JSON.stringify(withBuiltIns(await loadLocks(o)), null, 1)
+  if (action === 'list') return JSON.stringify({ ...withBuiltIns(await loadLocks(o)), [HEAVY_RESOURCE]: await heavyLockOf(t) }, null, 1)
   if (action === 'history') return JSON.stringify(historyStatsOf(await loadHistory(o)), null, 1)
   if (resource === '') return 'resource is required'
+  if (resource === HEAVY_RESOURCE) return respondHeavy(t, input)
   if (action === 'define') return define(o, resource, input)
   if (action === 'acquire') return acquire(o, resource, label)
   if (action === 'release') return releaseFor(o, resource, input)
@@ -426,7 +453,7 @@ async function answerCall($: EngineInterface, e: { agentId?: string }): Promise<
   const input = e as unknown as Input
   // Every subagent of a session shares its id: a slot taken with no label is labelled by its loop, never the session's.
   const o = { ...opsOf($), ownGrants, ...(e.agentId ? { agent: e.agentId } : {}) }
-  const reply = await respond(o, e.agentId && !input.label ? { ...input, label: e.agentId } : input)
+  const reply = await respond(o, turnOpsOf($), e.agentId && !input.label ? { ...input, label: e.agentId } : input)
   await refreshBand($, o).catch(error => o.log(`machine-locks band: ${String(error)}`))
   return [reply, ...ownGrants].join('\n')
 }
@@ -513,6 +540,30 @@ export const register: Register = on => {
     const reason = guardVerdictOf(await loadLocks(opsOf($)), command, await $.session.id(), TOOL_ID, e.agentId ? await lineageOf($, e.agentId) : undefined)
     return reason ? { deny: reason } : next(e)
   })
+
+  // After the permission check, so a command waits for the machine only once it may run. A failure here never
+  // keeps a command from running.
+  on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
+    const command = (e as unknown as { command?: unknown }).command
+    if (typeof command !== 'string') return next(e)
+    const o = turnOpsOf($)
+    const heavy = await heavyWorkOf(o, command)
+    if (!heavy) return next(e)
+    const turn = await takeTurn(o, heavy, command, e.agentId, () => next.signal.aborted)
+    if (turn.kind === 'handback') return { deny: turn.text }
+    if (turn.kind === 'aborted') return { deny: `machine-locks: interrupted while "${heavy.name}" waited for room; it did not run` }
+    if (turn.id === undefined) return next(e)
+    const { id } = turn
+    let background: { backgroundTaskId?: string; backgroundOutputPath?: string } | undefined
+    try {
+      const ran = await next(e)
+      background = ran.result as typeof background
+      return ran
+    } finally {
+      const isBackground = typeof background === 'object' && background?.backgroundTaskId !== undefined
+      await (isBackground ? followBackground(o, id, background?.backgroundOutputPath) : leave(o, id)).catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+    }
+  }).catch(($, e, next) => next(e))
 
   // A session that ends for good frees its slots. A background session paused by its supervisor ends with
   // `other` and comes back on a message, so it keeps them; a gone one is freed by the sweep once someone waits.
