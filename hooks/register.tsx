@@ -4,7 +4,7 @@ import type { MachineLocks, MachineLocksGuard as Guard, MachineLocksHold as Hold
 import { acquireIn, admitIn, budgetOf, builtInLockOf, resourceNameOf, withBuiltIns, linuxBudgetOf, budgetQueueOf, deadHoldersOf, defineIn, guardVerdictOf, historyStatsOf, historyWith, liveSessionsOf, LOCKS_KEY, longHeldOf, nameOf, releaseIn, removeIn, roomOf } from './table'
 import type { AgentRow, Budget } from './table'
 import { HEAVY_RESOURCE } from './heavy'
-import { gatedOf, gateProblemOf, heavyLockOf, heavyWorkOf, openLostGate, resumeGates, runGated, runInPlace, setHeavyCapacity, takeTurn } from './turn'
+import { gatedOf, gateProblemOf, heavyLockOf, heavyWorkOf, openLostGate, resumeGates, runGated, runInPlace, setHeavyCapacity, takeTurn, withWaitNote } from './turn'
 import type { TurnOps } from './turn'
 import { bandModelOf } from './band'
 import { stackBands } from './bands'
@@ -566,7 +566,7 @@ export const register: Register = on => {
     const turn = await takeTurn(o, { ...ask, isAborted: () => next.signal.aborted, isBackground: call.run_in_background === true })
     if (turn.kind === 'handback') return { deny: turn.text }
     if (turn.kind === 'aborted') return { deny: `machine-locks: interrupted while "${heavy.name}" waited for room; it did not run` }
-    return turn.id === undefined ? next(e) : runInPlace(o, turn.id, () => next(e))
+    return withWaitNote(await (turn.id === undefined ? next(e) : runInPlace(o, turn.id, () => next(e))), turn.waitedMs)
   }).catch(($, e, next) => next(e))
 
   // A session that ends for good frees its slots. A background session paused by its supervisor ends with
