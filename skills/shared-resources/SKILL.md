@@ -45,9 +45,10 @@ other session wait.
 
 ## Test suites, typechecks and builds
 
-These need no acquire. Bash holds each one back until the machine has room, then runs it, so a suite or a push can
-take minutes to start while other sessions work: let it wait, and do not retry it another way. When Bash answers
-that a command has not run yet, run the same command again: it keeps its place. A command run in the background
-is answered at once when there is no room, with a loop to put in front of it: run it again that way, in the
-background, with the timeout it names, and go on with other work. To check one change, run its test
-file alone, which never waits.
+These need no acquire. Bash holds each one back until the machine has room, then runs it, so a suite or a push
+can take minutes to start while other sessions work: let it wait, and do not retry it another way. Do not split
+a suite or a build into parts run at the same time to save time: one already uses every core, so the parts only
+load the machine the other sessions share. When Bash answers that a command has not run yet, run the same
+command again: it keeps its place. A command run in the background is answered at once when there is no room,
+with a loop to put in front of it: run it again that way, in the background, with the timeout it names, and go
+on with other work. To check one change, run its test file alone, which never waits.
