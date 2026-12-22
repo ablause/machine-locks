@@ -276,7 +276,7 @@ async function alertLongHolds(o: Ops, now: number): Promise<void> {
   const kept = Object.fromEntries(Object.entries(alerted).filter(([k]) => current.has(k)))
   await o.set(ALERTED_KEY, { ...kept, ...Object.fromEntries(found.map(f => [f.key, now])) })
   void o.submit(
-    `[machine-locks] This session has held a shared machine slot for long:\n${found.map(f => f.line).join('\n')}\nRelease each one you no longer use through ${TOOL_ID}; when a job still runs under it, check it is not stuck, and stop it past its budget.`,
+    `[machine-locks] This session has held a shared machine slot for long:\n${found.map(f => f.line).join('\n')}\nRelease each one you no longer use through ${TOOL_ID}; when a job still runs under it, keep the slot while the job makes progress, and stop the job only if it is stuck.`,
   )
 }
 
