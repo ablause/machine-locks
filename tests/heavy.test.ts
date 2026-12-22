@@ -203,6 +203,29 @@ test('seven sessions at once: two run, each end lets the next one in, and all of
   expect(m.heavy()).toEqual({ running: [], waiting: [] })
 })
 
+test('a command that waited says so in its answer, one that started at once does not', async ($, on) => {
+  const m = machine(on)
+  const calls = []
+  for (const s of [1, 2, 3]) calls.push((await m.bash($, s, 'pnpm test')).call as Promise<{ context?: readonly string[] }>)
+  await m.clock.advance(60_000)
+  m.end('s1')
+  await m.clock.advance(4000)
+  m.end('s3')
+  expect((await calls[0])?.context).toBeUndefined()
+  expect((await calls[2])?.context?.[0]).toContain('for room on this machine before it started')
+})
+
+test('a command that waited, then ran because the line was turned off, says so too', async ($, on) => {
+  const m = machine(on)
+  const calls = []
+  for (const s of [1, 2, 3]) calls.push((await m.bash($, s, 'pnpm test')).call as Promise<{ context?: readonly string[] }>)
+  await m.clock.advance(60_000)
+  await $.tool.call({ tool: 'mcp__machine-locks__locks', action: 'define', resource: 'heavy-commands', capacity: 0 } as never)
+  await m.clock.advance(4000)
+  m.end('s3')
+  expect((await calls[2])?.context?.[0]).toContain('for room on this machine before it started')
+})
+
 test('a light command runs at once while the line is full', async ($, on) => {
   const m = machine(on)
   for (const s of [1, 2, 3]) await m.bash($, s, 'pnpm build')

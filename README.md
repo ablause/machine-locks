@@ -125,7 +125,8 @@ guard that fails lets the command run.
 ## Heavy commands
 
 Across every session of the machine, whatever the project, Bash holds a heavy command back until the machine has
-room, then runs it. Claude sees a command that takes longer to answer; the status line says what it waits for.
+room, then runs it. Claude sees a command that takes longer to answer, with a line saying how long it waited when
+that was 15 seconds or more; the status line says what it waits for.
 
 | Counts as   | Commands                                                                                          |
 | ----------- | ------------------------------------------------------------------------------------------------- |

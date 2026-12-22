@@ -78,7 +78,7 @@ export async function heavyWorkOf(o: TurnOps, command: string): Promise<Heavy | 
   return heavy
 }
 
-export type Turn = { kind: 'run'; id?: string } | { kind: 'handback'; text: string } | { kind: 'aborted' }
+export type Turn = { kind: 'run'; id?: string; waitedMs?: number } | { kind: 'handback'; text: string } | { kind: 'aborted' }
 
 /**
  * A command that starts with this loop is a background task that waits by itself while its gate, a file, exists. Claude
@@ -190,7 +190,7 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
         const state = heavyStateOf(await o.get(HEAVY_KEY))
         if (capacityOf(state) === 0) {
           await leave(o, me.id)
-          return { kind: 'run' }
+          return { kind: 'run', waitedMs: now - start }
         }
         let ahead = lineOf(state, now).findIndex(w => w.id === me.id)
         if (now - writtenAt >= SEEN_EVERY_MS || ahead <= 0) {
@@ -200,7 +200,7 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
             if (!isFirst(current, me, alive, now)) return tryStart(current, me, alive, null, now)
             return tryStart(await lookedAt(o, current, now), me, alive, await o.budget(), now)
           })
-          if (tried?.isStarted) return { kind: 'run', id: me.id }
+          if (tried?.isStarted) return { kind: 'run', id: me.id, waitedMs: now - start }
           if (tried) {
             writtenAt = now
             ahead = tried.ahead
@@ -215,7 +215,7 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
         show(o, me.id, textOf(heavy, Math.max(0, ahead)))
       } catch (error) {
         o.log(`machine-locks heavy: ${String(error)}`)
-        if (now - workedAt > BROKEN_MS) return { kind: 'run' }
+        if (now - workedAt > BROKEN_MS) return { kind: 'run', waitedMs: now - start }
       }
       if (now - start > HANDBACK_MS && !gate) {
         await stepOut(o, me.id, now)
@@ -225,7 +225,7 @@ async function waitInLine(o: TurnOps, me: Waiting, isAborted: () => boolean, isB
       const isPaused = await pause(o, POLL_SECONDS).then(() => true, () => false)
       if (!isPaused && !isAborted()) {
         await leave(o, me.id)
-        return { kind: 'run' }
+        return { kind: 'run', waitedMs: now - start }
       }
     }
   } finally {
@@ -264,6 +264,16 @@ type Background = { backgroundTaskId?: string; backgroundOutputPath?: string }
 const backgroundOf = (ran: { result?: unknown } | undefined): Background | null => {
   const result = ran?.result as Background | null | undefined
   return typeof result === 'object' && result?.backgroundTaskId !== undefined ? result : null
+}
+
+/** A wait shorter than this goes unsaid. */
+const TOLD_WAIT_MS = 15_000
+
+/** The answer of a command that waited for its turn, with a line that tells Claude the wait from the command's own time. */
+export function withWaitNote<R extends { deny?: string; context?: readonly string[] }>(ran: R, waitedMs = 0): R {
+  if (waitedMs < TOLD_WAIT_MS || ran.deny !== undefined) return ran
+  const note = `machine-locks: this command waited ${Math.round(waitedMs / 1000)} seconds for room on this machine before it started. That wait is not the command's own time, and splitting the command would not shorten it.`
+  return { ...ran, context: [...(ran.context ?? []), note] }
 }
 
 /** Runs a command whose turn came, and frees its place once it ends. */
