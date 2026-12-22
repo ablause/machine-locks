@@ -8,6 +8,7 @@ import { CODEX_TOOL, codexPidOf, nodeFiles, run, sessionOf } from './node'
 const WAIT_MS = Number(process.env.MACHINE_LOCKS_WAIT_SEC ?? 1500) * 1000
 
 const DESCRIPTION = `Exclusive resources shared by every Codex and Claude Code session on this machine (a simulator or device, a local database, fixed ports, build capacity), so two sessions never use one at once.
+Ready without a define: "ios-simulator" and "android-emulator" (one session at a time, Bash refuses their boot commands without a slot) and "port:<number>" for any fixed port, such as "port:8081" for Metro (one session at a time).
 Actions: "list" (every resource with its capacity, holders and queue); "history" (per resource, how often a slot was queued for and how long slots waited and were held); "define" (resource, capacity; add memoryGb and/or cores, what one slot uses, to grant slots from the machine's free memory and cores; add guard to have Bash refuse the commands that need a slot, or that act on every session's instance at once); "acquire" (resource, label: answers once the slot is yours; it can take minutes while another session holds it, and if it answers still queued, call it again with the same resource and label to keep your place); "release" (resource, label: frees your slot as soon as you are done, and the next session in line gets it); "remove" (resource, refused while another session holds or waits on it).
 "label" says what the slot is for, such as a task id. Every slot of this session is freed when it exits.`
 
@@ -63,7 +64,7 @@ function handle(message: Message): void {
     return reply(id, {
       protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18',
       capabilities: { tools: {} },
-      serverInfo: { name: 'machine-locks', version: '0.2.0' },
+      serverInfo: { name: 'machine-locks', version: '0.4.0' },
       instructions: INSTRUCTIONS,
     })
   }

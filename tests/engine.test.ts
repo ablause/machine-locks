@@ -104,6 +104,32 @@ test('a Codex holder whose process is gone is freed once someone waits, and a li
   expect(await respond(a, { action: 'release', resource: 'db', holder: 'codex:41' })).toBe('db released, granted to claude-a')
 })
 
+test('a Codex session shares the built-in devices and ports, and the heavy commands are not its line', async () => {
+  const m = machine()
+  const x = m.codex(41)
+  expect(Object.keys(JSON.parse(await respond(x, { action: 'list' })))).toEqual(['ios-simulator', 'android-emulator'])
+  expect(await respond(x, { action: 'acquire', resource: 'port:08081' })).toContain('port:8081 granted')
+  expect(await respond(m.claude('claude-a'), { action: 'acquire', resource: 'port:8081' })).toContain('port:8081 queued, 0 ahead')
+  expect(await respond(x, { action: 'define', resource: 'heavy-commands', capacity: 0 })).toContain('Claude Code sessions only')
+  expect(Object.keys((await x.readShared('locks')) as object)).toEqual(['port:8081'])
+})
+
+test('the sweep frees a gone Codex holder only once someone waits, and keeps a live one', async () => {
+  const m = machine()
+  const a = m.claude('claude-a')
+  await respond(m.codex(41), { action: 'acquire', resource: 'port:8081' })
+  await respond(m.codex(42), { action: 'acquire', resource: 'port:8082' })
+  await respond(a, { action: 'acquire', resource: 'port:8082' })
+  m.running.delete(41)
+  const holders = async () => Object.values((await a.readShared('locks')) as Record<string, { holders: { session: string }[] }>).map(l => l.holders.map(h => h.session))
+  await sweep(a)
+  expect(await holders()).toEqual([['codex:41'], ['codex:42']])
+  await respond(a, { action: 'acquire', resource: 'port:8081' })
+  m.clock.now += 3 * 60_000
+  await sweep(a)
+  expect(await holders()).toEqual([['claude-a'], ['codex:42']])
+})
+
 test('the table is read from the store until its file exists', async () => {
   const m = machine()
   const a = m.claude('claude-a')

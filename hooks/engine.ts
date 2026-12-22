@@ -5,6 +5,7 @@ import {
   alivePidsOf,
   budgetOf,
   budgetQueueOf,
+  builtInLockOf,
   deadHoldersOf,
   defineIn,
   historyStatsOf,
@@ -17,10 +18,13 @@ import {
   nameOf,
   releaseIn,
   removeIn,
+  resourceNameOf,
   roomOf,
   untoldOf,
+  withBuiltIns,
   withHolder,
 } from './table'
+import { HEAVY_RESOURCE } from './heavy'
 import type { AgentRow, Budget } from './table'
 
 export type Run = { exitCode: number; stdout: string }
@@ -61,6 +65,8 @@ export type Ops = {
   ownGrants?: string[]
   /** The subagent loop the tool call runs in, absent on the main loop: workers of one session are told apart by it. */
   agent?: string
+  /** The heavy commands' line, as `list` shows it and as the tool sizes it: absent in Codex, whose commands do not wait in it. */
+  heavy?: { lock: () => Promise<unknown>; respond: (input: Input) => Promise<string> }
 }
 
 /** Where every host on the machine keeps the table, unless MACHINE_LOCKS_DIR says otherwise: under the user's home, never a folder other users can write. */
@@ -244,8 +250,8 @@ export async function releaseSession(o: Ops, session: string): Promise<Release[]
 }
 
 export const apiOf = (o: Ops): MachineLocks => ({
-  list: () => loadLocks(o),
-  release: (resource, session, label) => release(o, resource, label === undefined ? { session } : { session, label }),
+  list: async () => withBuiltIns(await loadLocks(o)),
+  release: (resource, session, label) => release(o, resourceNameOf(resource), label === undefined ? { session } : { session, label }),
   releaseSession: session => releaseSession(o, session),
 })
 
@@ -258,13 +264,13 @@ export async function machineBudget(o: Ops): Promise<Budget | null> {
   return linuxBudgetOf(loadavg.stdout, nproc.stdout, meminfo.stdout)
 }
 
-/** A holder whose session is gone never releases: when someone waits on its lock, its slot goes to the next in line. */
+/** A holder whose session is gone never releases: its slot is freed here, and goes to the next in line. */
 async function freeDead(o: Ops): Promise<void> {
   const all = await loadLocks(o)
-  if (!Object.values(all).some(l => l.queue.length > 0)) return
+  if (!Object.values(all).some(l => l.holders.length > 0)) return
   const rows = o.agents ? await o.agents() : null
   const alive = await alivePids(o, holderPidsOf(all))
-  for (const { resource, holder } of deadHoldersOf(all, rows ? liveSessionsOf(rows) : null, alive)) {
+  for (const { resource, holder } of deadHoldersOf(all, rows, alive)) {
     o.log(`machine-locks: ${nameOf(holder)} is gone, its ${resource} slot is released`)
     await release(o, resource, { session: holder.session, label: holder.label ?? '' })
   }
@@ -293,7 +299,7 @@ async function alertLongHolds(o: Ops, now: number): Promise<void> {
   const kept = Object.fromEntries(Object.entries(alerted).filter(([k]) => current.has(k)))
   await o.set(ALERTED_KEY, { ...kept, ...Object.fromEntries(found.map(f => [f.key, now])) })
   void o.submit(
-    `[machine-locks] This session has held a shared machine slot for long:\n${found.map(f => f.line).join('\n')}\nRelease each one you no longer use through ${o.tool}; when a job still runs under it, check it is not stuck, and stop it past its budget.`,
+    `[machine-locks] This session has held a shared machine slot for long:\n${found.map(f => f.line).join('\n')}\nRelease each one you no longer use through ${o.tool}; when a job still runs under it, keep the slot while the job makes progress, and stop the job only if it is stuck.`,
   )
 }
 
@@ -304,11 +310,15 @@ async function isDue(o: Ops, key: string, periodMs: number, now: number): Promis
   return true
 }
 
-export async function sweep(o: Ops): Promise<void> {
+/** `openLostGate` lets go of a heavy command nobody waits for any more, one per period on the whole machine. */
+export async function sweep(o: Ops, openLostGate?: () => Promise<void>): Promise<void> {
   const now = await o.now()
   await tellUntold(o)
   await alertLongHolds(o, now)
-  if (await isDue(o, ADMIT_KEY, ADMIT_MS, now)) await admit(o)
+  if (await isDue(o, ADMIT_KEY, ADMIT_MS, now)) {
+    await openLostGate?.().catch(error => o.log(`machine-locks heavy: ${String(error)}`))
+    await admit(o)
+  }
   if (await isDue(o, SWEEP_KEY, SWEEP_MS, now)) await freeDead(o)
 }
 
@@ -326,7 +336,7 @@ export const INPUT_SCHEMA = {
     holder: { type: 'string', description: 'release: the session id or name of a session that is gone, to free its slot' },
     guard: {
       type: 'object',
-      description: 'define: regular expressions matched against Bash commands. ios-simulator and android-emulator watch their device commands without one',
+      description: 'define: regular expressions matched against Bash commands. ios-simulator and android-emulator watch their device commands without one; an empty object turns that off',
       properties: {
         needs: { type: 'array', items: { type: 'string' }, description: 'commands that run only while this session holds a slot' },
         forbid: { type: 'array', items: { type: 'string' }, description: 'commands that never run: they act on every session at once' },
@@ -402,7 +412,7 @@ async function waitForGrant(o: Ops, resource: string, holder: Holder): Promise<s
 
 /** Another session's slot is freed only once that session is gone: a live one is asked to release it itself. */
 async function releaseFor(o: Ops, resource: string, input: Input): Promise<string> {
-  const lock = (await loadLocks(o))[resource]
+  const lock = (await loadLocks(o))[resource] ?? builtInLockOf(resource)
   if (!lock) return `${resource} is not defined`
   const own = await o.id()
   const found = input.holder ? [...lock.holders, ...lock.queue].find(h => h.session === input.holder || h.name === input.holder) : undefined
@@ -425,17 +435,20 @@ async function releaseFor(o: Ops, resource: string, input: Input): Promise<strin
 }
 
 export async function respond(o: Ops, input: Input): Promise<string> {
-  const { action = '', resource = '', label = '' } = input
-  if (action === 'list') return JSON.stringify(await loadLocks(o), null, 1)
+  const { action = '', label = '' } = input
+  const resource = resourceNameOf(input.resource ?? '')
+  if (action === 'list') return JSON.stringify({ ...withBuiltIns(await loadLocks(o)), ...(o.heavy ? { [HEAVY_RESOURCE]: await o.heavy.lock() } : {}) }, null, 1)
   if (action === 'history') return JSON.stringify(historyStatsOf(await loadHistory(o)), null, 1)
   if (resource === '') return 'resource is required'
+  if (resource === HEAVY_RESOURCE) return o.heavy ? o.heavy.respond(input) : `${HEAVY_RESOURCE} is a line of Claude Code sessions only: nothing to take or change from here`
   if (action === 'define') return define(o, resource, input)
   if (action === 'acquire') return acquire(o, resource, label)
   if (action === 'release') return releaseFor(o, resource, input)
   if (action === 'remove') {
     const session = await o.id()
     const { heldBy } = await changeLocks(o, all => removeIn(all, resource, session))
-    return heldBy.length ? `${resource} kept: another session still holds or waits on it (${heldBy.join(', ')})` : `${resource} removed`
+    if (heldBy.length) return `${resource} kept: another session still holds or waits on it (${heldBy.join(', ')})`
+    return builtInLockOf(resource) ? `${resource} is built in: back to its default, one session at a time` : `${resource} removed`
   }
   return `unknown action ${action}`
 }
