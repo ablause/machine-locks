@@ -134,6 +134,7 @@ function machine(on: On, atStart?: HeavyState) {
   on('ui.log', () => ({ value: undefined }))
   on('ui.status', () => ({ value: undefined }) as never)
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: String(pid) } }) as never)
+  on('fs.exists', () => ({ value: false }))
   let hasPushHook = false
   const gates = new Set<string>()
   /** Stretches the waits between two polls: a long wait in fewer steps. */
@@ -146,6 +147,7 @@ function machine(on: On, atStart?: HeavyState) {
     if (program === 'rm') gates.delete(e.argv[2] ?? '')
     if (program === 'sysctl') return done('{ 3.00 3.00 3.00 }\n18\n51539607552\n')
     if (program === 'memory_pressure') return done('System-wide memory free percentage: 70%')
+    if (program === '/bin/sh') return done('\n/h')
     if (script.startsWith('ls -d')) return done([...gates].filter(g => g.startsWith(script.slice(6, script.indexOf('*')))).join('\n'))
     if (script.includes('kill -0')) return done([...e.argv.slice(4).filter(p => !dead.has(Number(p))), 'end'].join('\n'))
     if (script.includes('lsof')) return done(`${background.shell}\nend`)

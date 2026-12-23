@@ -7,7 +7,7 @@ isolate the code, not the simulator, the emulator or the ports.
 And when several of them start their test suites, typechecks or builds in the same minute, the machine freezes.
 
 machine-locks makes parallel agents take turns: the second one waits in line, and starts by itself as soon as
-the first one is done.
+the first one is done. [Codex](#codex) sessions can share the same line.
 
 ![Two Claude Code sessions ask for the iOS simulator: the second is queued, then granted when the first is done](docs/demo.gif)
 
@@ -28,6 +28,8 @@ port (`port:8081`) work out of the box.
 
 - Claude Code 2.1.333 or later.
 - macOS or Linux.
+- For Codex: Codex CLI with hooks (0.124 or later) and Node.js 22.18 or later, which runs the TypeScript
+  sources as they are.
 - An interactive session, in a terminal or in the Code tab of Claude Desktop, for a queued session to be woken
   by its `GRANTED`. Heavy commands also take turns under `claude -p`.
 
@@ -163,15 +165,54 @@ To turn it off on the whole machine, ask Claude to "define heavy-commands with c
 changes how many suites or builds run at once, "remove heavy-commands" goes back to the default, and `list` shows
 what runs and what waits.
 
+## Codex
+
+Codex loads the same lock engine as an MCP server, and the same Bash guards as a `PreToolUse` hook. Both read
+and write the table the mod uses, so a Codex session and a Claude Code session queue for one simulator
+together. From a clone of this repository, add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.machine-locks]
+command = "node"
+args = ["/path/to/machine-locks/codex/server.mjs"]
+# An acquire waits for its slot inside the call: give it longer than MACHINE_LOCKS_WAIT_SEC (1500 by default).
+tool_timeout_sec = 1800
+default_tools_approval_mode = "approve"
+
+[[hooks.PreToolUse]]
+matcher = "^Bash$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "node /path/to/machine-locks/codex/guard.mjs"
+```
+
+Codex runs a hook only once you have trusted it: review and trust this one in Codex after adding it.
+
+Codex cannot be woken by a message, so it works differently from the mod in four ways:
+
+- `acquire` holds the call until the slot is granted, sending progress notifications meanwhile. Past
+  `MACHINE_LOCKS_WAIT_SEC` it answers still queued, the place in line kept, and the same call goes on waiting.
+- Codex hands its MCP servers no session id, so a Codex session is known by its `codex` process, which the
+  server and the hook both find among their parents. A holder is alive while that process runs. One Codex
+  process that hosts several conversations at once (the desktop app) counts as one session.
+- There is no band, and no reminder after a long hold.
+- Its [heavy commands](#heavy-commands) start at once; their load still counts for the Claude Code sessions that wait.
+
+A Claude Code session granted a slot by a Codex release is not messaged at once: its own sweep, every thirty
+seconds, sends it the `GRANTED`.
+
 ## How it works
 
-The table lives in the mod store that every session on the machine shares. `$.store` has no compare-and-set
-across processes, so every change holds `/tmp/claude-machine-locks.mutex`, created by `mkdir`; one left by a
-session killed mid-change is taken over after ten seconds. The pure logic (queue, budget, guards, history)
-is in `hooks/table.ts`; `hooks/register.tsx` wires it to the tool, the hooks and the band.
+The table and the history of released slots live in `~/.local/state/machine-locks` (`MACHINE_LOCKS_DIR`
+overrides it), written whole through a rename, so every Claude Code and Codex session on the machine reads the
+same one. Every change holds `/tmp/claude-machine-locks.mutex`, created by `mkdir`; one left by a session killed
+mid-change is taken over after ten seconds. The pure logic (queue, budget, guards, history) is in
+`hooks/table.ts`, the lock engine that runs it against a host in `hooks/engine.ts`; `hooks/register.tsx` wires
+it to Claude Code's tool, hooks and band, and `codex/` to Codex.
 
 Heavy commands have a line of their own, so that a session holding a device never waits on one that waits for
-that device. It is one key of the store, changed by compare-and-set. `hooks/commands.ts` reads what a command
+that device. It is one key of Claude Code's store, changed by compare-and-set. `hooks/commands.ts` reads what a command
 runs, `hooks/heavy.ts` decides who starts, and `hooks/turn.ts` waits.
 
 Other mods can read and change the table through `$.machineLocks` (`list`, `release`, `releaseSession`),
